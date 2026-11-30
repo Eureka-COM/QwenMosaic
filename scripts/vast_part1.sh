@@ -6,6 +6,8 @@
 # results (never the weights) go to the private Hugging Face repo $HFREPO. A run whose result.json exists is
 # skipped, so the script can be started again after an interruption. Needs HF_TOKEN (write) in the environment.
 set -uo pipefail
+# the vastai/pytorch images keep torch in /venv/main, activated only for interactive shells
+[ -f /venv/main/bin/activate ] && . /venv/main/bin/activate
 W=${W:-/workspace/p1}
 REPO=${REPO:-https://github.com/Eureka-COM/QwenMosaic.git}
 BRANCH=${BRANCH:-exp/part1-probe}
