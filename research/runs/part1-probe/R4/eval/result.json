@@ -1,0 +1,42 @@
+{
+ "status": "done",
+ "results": [
+  {
+   "config": "teacher",
+   "kept_original": [],
+   "mmlu_all": 0.815,
+   "mmlu_all_n": 400,
+   "mmlu_math": 0.79,
+   "mmlu_math_n": 100,
+   "mmlu_rest": 0.8233,
+   "mmlu_rest_n": 300,
+   "seconds": 25.5
+  },
+  {
+   "config": "all",
+   "kept_original": [],
+   "kl[cosmopedia-100k:text]": 0.1311,
+   "top1[cosmopedia-100k:text]": 0.83714,
+   "ppl_ratio[cosmopedia-100k:text]": 1.0933,
+   "kl[ultrachat:messages]": 0.29282,
+   "top1[ultrachat:messages]": 0.80813,
+   "ppl_ratio[ultrachat:messages]": 0.4268,
+   "kl[wikipedia-ja:text]": 0.1414,
+   "top1[wikipedia-ja:text]": 0.85528,
+   "ppl_ratio[wikipedia-ja:text]": 1.0862,
+   "kl[codeparrot:content]": 0.15532,
+   "top1[codeparrot:content]": 0.90199,
+   "ppl_ratio[codeparrot:content]": 1.1388,
+   "kl[finemath:text]": 0.16795,
+   "top1[finemath:text]": 0.86547,
+   "ppl_ratio[finemath:text]": 1.157,
+   "mmlu_all": 0.74,
+   "mmlu_all_n": 400,
+   "mmlu_math": 0.66,
+   "mmlu_math_n": 100,
+   "mmlu_rest": 0.7667,
+   "mmlu_rest_n": 300,
+   "seconds": 89.6
+  }
+ ]
+}

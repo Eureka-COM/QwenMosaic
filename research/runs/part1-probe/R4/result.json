@@ -1,0 +1,57 @@
+{
+ "stage": 2,
+ "status": "done",
+ "step": 610,
+ "total_steps": 610,
+ "tokens": 4997120,
+ "eval": {
+  "kl": 0.16993,
+  "nll_student": 1.91922,
+  "nll_teacher": 2.03722,
+  "top1": 0.85393,
+  "ppl_ratio": 0.8887,
+  "positions": 8188,
+  "calibration": {
+   "entropy_teacher": 1.2047,
+   "entropy_student": 1.37148,
+   "correct_teacher": 0.58671,
+   "correct_student": 0.57169,
+   "nll_teacher_temperature_1.25": 1.95047,
+   "nll_teacher_temperature_1.5": 2.10986,
+   "hard_nll": 8.0,
+   "hard_positions": 431.0,
+   "nll_teacher_hard": 12.9272,
+   "nll_student_hard": 9.4856,
+   "nll_teacher_rest": 1.43215,
+   "nll_student_rest": 1.4988
+  },
+  "rel_mse": {
+   "3": 0.42086,
+   "7": 0.34397,
+   "11": 0.32647,
+   "15": 0.34883,
+   "19": 0.4225,
+   "23": 0.47246,
+   "27": 0.39525,
+   "31": 0.44886,
+   "35": 0.40688,
+   "39": 0.47122,
+   "43": 0.3933,
+   "47": 0.47601,
+   "51": 0.41052,
+   "55": 0.48927,
+   "59": 0.37542,
+   "63": 0.18682
+  },
+  "rel_mse_mean": 0.39929
+ },
+ "minutes": 102.7,
+ "train": "mem+lora",
+ "backends": {
+  "attention": "official (training) / dense (no-grad)",
+  "leaky_average": "kernel",
+  "attention_fallback": null,
+  "leaky_fallback": null,
+  "upstream_commit": "c2ca0e88c5c89fc18a0a9465d6f7a1c3c8ea8faf"
+ }
+}

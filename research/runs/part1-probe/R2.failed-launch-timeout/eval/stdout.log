@@ -1,0 +1,17 @@
+Loading weights:   0%|          | 0/851 [00:00<?, ?it/s]Loading weights: 100%|██████████| 851/851 [00:00<00:00, 13624.47it/s]
+Traceback (most recent call last):
+  File "/workspace/p1/QwenMosaic/scripts/mq_layer_probe.py", line 155, in <module>
+    main()
+  File "/workspace/p1/QwenMosaic/scripts/mq_layer_probe.py", line 79, in main
+    mq, tok = load_mosaic_qwen(args.model, args.delta, dtype=dtype, device=device, keep_teacher=True)
+              ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/workspace/p1/QwenMosaic/src/mmllm/mosaic_qwen.py", line 947, in load_mosaic_qwen
+    meta = json.loads((Path(delta) / "mq_config.json").read_text())
+                      ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/venv/main/lib/python3.12/pathlib.py", line 1027, in read_text
+    with self.open(mode='r', encoding=encoding, errors=errors) as f:
+         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/venv/main/lib/python3.12/pathlib.py", line 1013, in open
+    return io.open(self, mode, buffering, encoding, errors, newline)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+FileNotFoundError: [Errno 2] No such file or directory: '/workspace/p1/runs/R2/delta/mq_config.json'

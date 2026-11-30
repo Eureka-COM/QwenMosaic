@@ -1,0 +1,93 @@
+Loading weights:   0%|          | 0/851 [00:00<?, ?it/s]Loading weights:   0%|          | 1/851 [00:00<04:14,  3.34it/s]Loading weights:   3%|▎         | 29/851 [00:00<00:09, 90.19it/s]Loading weights:   6%|▋         | 54/851 [00:00<00:05, 136.83it/s]Loading weights:  10%|▉         | 82/851 [00:00<00:04, 175.32it/s]Loading weights:  13%|█▎        | 107/851 [00:00<00:03, 194.12it/s]Loading weights:  16%|█▌        | 135/851 [00:00<00:03, 213.14it/s]Loading weights:  19%|█▉        | 160/851 [00:00<00:03, 221.40it/s]Loading weights:  22%|██▏       | 188/851 [00:01<00:02, 233.36it/s]Loading weights:  25%|██▌       | 213/851 [00:01<00:02, 235.60it/s]Loading weights:  28%|██▊       | 241/851 [00:01<00:02, 244.32it/s]Loading weights:  31%|███▏      | 266/851 [00:01<00:02, 242.71it/s]Loading weights:  34%|███▍      | 293/851 [00:01<00:02, 246.13it/s]Loading weights:  37%|███▋      | 319/851 [00:01<00:02, 247.61it/s]Loading weights:  41%|████      | 347/851 [00:01<00:01, 252.92it/s]Loading weights:  44%|████▍     | 373/851 [00:01<00:01, 251.81it/s]Loading weights:  47%|████▋     | 399/851 [00:01<00:01, 249.69it/s]Loading weights:  50%|████▉     | 425/851 [00:01<00:01, 250.53it/s]Loading weights:  53%|█████▎    | 453/851 [00:02<00:01, 253.18it/s]Loading weights:  56%|█████▋    | 479/851 [00:02<00:01, 252.60it/s]Loading weights:  59%|█████▉    | 506/851 [00:02<00:01, 254.11it/s]Loading weights:  63%|██████▎   | 532/851 [00:02<00:01, 253.84it/s]Loading weights:  66%|██████▌   | 558/851 [00:02<00:01, 250.52it/s]Loading weights:  69%|██████▊   | 584/851 [00:02<00:01, 250.52it/s]Loading weights:  72%|███████▏  | 612/851 [00:02<00:00, 253.69it/s]Loading weights:  75%|███████▍  | 638/851 [00:02<00:00, 253.57it/s]Loading weights:  78%|███████▊  | 664/851 [00:02<00:00, 250.55it/s]Loading weights:  81%|████████  | 690/851 [00:03<00:00, 250.45it/s]Loading weights:  84%|████████▍ | 718/851 [00:03<00:00, 254.05it/s]Loading weights:  87%|████████▋ | 744/851 [00:03<00:00, 252.60it/s]Loading weights:  91%|█████████ | 771/851 [00:03<00:00, 250.97it/s]Loading weights:  94%|█████████▎| 797/851 [00:03<00:00, 249.16it/s]Loading weights:  97%|█████████▋| 824/851 [00:03<00:00, 249.69it/s]Loading weights: 100%|█████████▉| 849/851 [00:03<00:00, 246.09it/s]Loading weights: 100%|██████████| 851/851 [00:03<00:00, 230.96it/s]
+ninja: no work to do.
+{"event": "start", "step": 0, "elapsed_min": 1.97, "layers": [3, 7, 11, 15, 19, 23, 27, 31, 35, 39, 43, 47, 51, 55, 59, 63], "trainable": 1211271680, "total_steps": 610, "backends": {"attention": "official (training) / dense (no-grad)", "leaky_average": "kernel", "attention_fallback": null, "leaky_fallback": null, "upstream_commit": "c2ca0e88c5c89fc18a0a9465d6f7a1c3c8ea8faf"}, "delta_in": "/workspace/p1/delta-s2", "train": "mem+lora", "resumed_from": null, "store": null}
+[transformers] `causal_conv1d_fn` is falling back to its reference PyTorch implementation because `causal_conv1d` is not installed. This is correct but much slower; install `causal_conv1d` for the optimized kernel.
+{"event": "eval", "step": 0, "elapsed_min": 2.06, "tokens": 0, "kl": 0.16669, "nll_student": 1.91375, "nll_teacher": 2.03722, "top1": 0.85467, "ppl_ratio": 0.8838, "positions": 8188, "calibration": {"entropy_teacher": 1.2047, "entropy_student": 1.38077, "correct_teacher": 0.58671, "correct_student": 0.57645, "nll_teacher_temperature_1.25": 1.95047, "nll_teacher_temperature_1.5": 2.10986, "hard_nll": 8.0, "hard_positions": 431.0, "nll_teacher_hard": 12.9272, "nll_student_hard": 9.6396, "nll_teacher_rest": 1.43215, "nll_student_rest": 1.48448}, "rel_mse": {"3": 0.42137, "7": 0.34796, "11": 0.32979, "15": 0.35375, "19": 0.42527, "23": 0.47503, "27": 0.39708, "31": 0.45076, "35": 0.40778, "39": 0.47272, "43": 0.3934, "47": 0.47618, "51": 0.41065, "55": 0.4887, "59": 0.37648, "63": 0.18897}, "rel_mse_mean": 0.40099, "gpu_gb_peak": 56.13, "gpu_gb_held_peak": 56.82, "gpu_gb_not_torch": 0.79, "gpu_gb_free": 37.36}
+{"event": "step", "step": 1, "elapsed_min": 2.59, "tokens": 8192, "kl": 0.20719, "ce": 1.9112, "hidden": 0.0, "cos": 0.0, "masked": 0.0, "lr": 1.5e-06, "tok_per_s": 259.5, "gpu_gb_peak": 72.83, "gpu_gb_held_peak": 74.81, "gpu_gb_not_torch": 2.17, "gpu_gb_free": 17.99}
+{"event": "step", "step": 2, "elapsed_min": 2.75, "tokens": 16384, "kl": 0.15261, "ce": 1.8607, "hidden": 0.0, "cos": 0.0, "masked": 0.0, "lr": 3e-06, "tok_per_s": 871.0, "gpu_gb_peak": 72.84, "gpu_gb_held_peak": 75.41, "gpu_gb_not_torch": 2.17, "gpu_gb_free": 17.39}
+{"event": "step", "step": 3, "elapsed_min": 2.9, "tokens": 24576, "kl": 0.19318, "ce": 2.1606, "hidden": 0.0, "cos": 0.0, "masked": 0.0, "lr": 4.5e-06, "tok_per_s": 864.3, "gpu_gb_peak": 72.84, "gpu_gb_held_peak": 75.41, "gpu_gb_not_torch": 2.17, "gpu_gb_free": 17.39}
+{"event": "step", "step": 4, "elapsed_min": 3.06, "tokens": 32768, "kl": 0.28256, "ce": 2.1712, "hidden": 0.0, "cos": 0.0, "masked": 0.0, "lr": 6e-06, "tok_per_s": 849.0, "gpu_gb_peak": 72.84, "gpu_gb_held_peak": 75.41, "gpu_gb_not_torch": 2.17, "gpu_gb_free": 17.39}
+{"event": "step", "step": 5, "elapsed_min": 3.22, "tokens": 40960, "kl": 0.39112, "ce": 1.9504, "hidden": 0.0, "cos": 0.0, "masked": 0.0, "lr": 7.5e-06, "tok_per_s": 853.0, "gpu_gb_peak": 72.84, "gpu_gb_held_peak": 75.41, "gpu_gb_not_torch": 2.17, "gpu_gb_free": 17.39}
+{"event": "step", "step": 6, "elapsed_min": 3.39, "tokens": 49152, "kl": 0.1776, "ce": 1.4456, "hidden": 0.0, "cos": 0.0, "masked": 0.0, "lr": 9e-06, "tok_per_s": 839.7, "gpu_gb_peak": 72.84, "gpu_gb_held_peak": 75.41, "gpu_gb_not_torch": 2.17, "gpu_gb_free": 17.39}
+{"event": "step", "step": 7, "elapsed_min": 3.55, "tokens": 57344, "kl": 0.13769, "ce": 1.8433, "hidden": 0.0, "cos": 0.0, "masked": 0.0, "lr": 1.05e-05, "tok_per_s": 844.5, "gpu_gb_peak": 72.84, "gpu_gb_held_peak": 75.41, "gpu_gb_not_torch": 2.17, "gpu_gb_free": 17.39}
+{"event": "step", "step": 8, "elapsed_min": 3.71, "tokens": 65536, "kl": 0.14085, "ce": 1.4343, "hidden": 0.0, "cos": 0.0, "masked": 0.0, "lr": 1.2e-05, "tok_per_s": 832.4, "gpu_gb_peak": 72.84, "gpu_gb_held_peak": 75.41, "gpu_gb_not_torch": 2.17, "gpu_gb_free": 17.39}
+{"event": "step", "step": 9, "elapsed_min": 3.88, "tokens": 73728, "kl": 0.1985, "ce": 1.5054, "hidden": 0.0, "cos": 0.0, "masked": 0.0, "lr": 1.35e-05, "tok_per_s": 828.7, "gpu_gb_peak": 72.84, "gpu_gb_held_peak": 75.41, "gpu_gb_not_torch": 2.17, "gpu_gb_free": 17.39}
+{"event": "step", "step": 10, "elapsed_min": 4.04, "tokens": 81920, "kl": 0.17876, "ce": 1.7061, "hidden": 0.0, "cos": 0.0, "masked": 0.0, "lr": 1.5e-05, "tok_per_s": 834.6, "gpu_gb_peak": 72.84, "gpu_gb_held_peak": 75.41, "gpu_gb_not_torch": 2.17, "gpu_gb_free": 17.39}
+{"event": "step", "step": 11, "elapsed_min": 4.21, "tokens": 90112, "kl": 0.2091, "ce": 2.1783, "hidden": 0.0, "cos": 0.0, "masked": 0.0, "lr": 1.65e-05, "tok_per_s": 824.5, "gpu_gb_peak": 72.84, "gpu_gb_held_peak": 75.41, "gpu_gb_not_torch": 2.17, "gpu_gb_free": 17.39}
+{"event": "step", "step": 12, "elapsed_min": 4.37, "tokens": 98304, "kl": 0.17648, "ce": 1.676, "hidden": 0.0, "cos": 0.0, "masked": 0.0, "lr": 1.8e-05, "tok_per_s": 829.6, "gpu_gb_peak": 72.84, "gpu_gb_held_peak": 75.41, "gpu_gb_not_torch": 2.17, "gpu_gb_free": 17.39}
+Traceback (most recent call last):
+  File "/workspace/p1/QwenMosaic/scripts/mq_stage2.py", line 324, in <module>
+    main()
+  File "/workspace/p1/QwenMosaic/scripts/mq_stage2.py", line 259, in main
+    h_s, outs_s = hidden_states(model, ids), None
+                  ^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/workspace/p1/QwenMosaic/src/mmllm/mq_train.py", line 118, in hidden_states
+    return _text_model(model)(input_ids=ids, use_cache=False).last_hidden_state
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/venv/main/lib/python3.12/site-packages/torch/nn/modules/module.py", line 1783, in _wrapped_call_impl
+    return self._call_impl(*args, **kwargs)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/venv/main/lib/python3.12/site-packages/torch/nn/modules/module.py", line 1889, in _call_impl
+    return inner()
+           ^^^^^^^
+  File "/venv/main/lib/python3.12/site-packages/torch/nn/modules/module.py", line 1837, in inner
+    result = forward_call(*args, **kwargs)
+             ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/venv/main/lib/python3.12/site-packages/transformers/utils/generic.py", line 1081, in wrapper
+    output = func(self, *args, **kwargs)
+             ^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/venv/main/lib/python3.12/site-packages/transformers/utils/output_capturing.py", line 287, in wrapper
+    outputs = func(self, *args, **kwargs)
+              ^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/venv/main/lib/python3.12/site-packages/transformers/models/qwen3_5/modeling_qwen3_5.py", line 1279, in forward
+    hidden_states = decoder_layer(
+                    ^^^^^^^^^^^^^^
+  File "/venv/main/lib/python3.12/site-packages/transformers/modeling_layers.py", line 110, in __call__
+    return self._gradient_checkpointing_func(partial(super().__call__, **kwargs), *args)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/venv/main/lib/python3.12/site-packages/torch/_compile.py", line 54, in inner
+    return disable_fn(*args, **kwargs)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/venv/main/lib/python3.12/site-packages/torch/_dynamo/eval_frame.py", line 1548, in _fn
+    return fn(*args, **kwargs)
+           ^^^^^^^^^^^^^^^^^^^
+  File "/venv/main/lib/python3.12/site-packages/torch/utils/checkpoint.py", line 606, in checkpoint
+    return _checkpoint_impl(
+           ^^^^^^^^^^^^^^^^^
+  File "/venv/main/lib/python3.12/site-packages/torch/utils/checkpoint.py", line 681, in _checkpoint_impl
+    gen.throw(e)
+  File "/venv/main/lib/python3.12/site-packages/torch/utils/checkpoint.py", line 1988, in _checkpoint_without_reentrant_generator_impl
+    yield
+  File "/venv/main/lib/python3.12/site-packages/torch/utils/checkpoint.py", line 678, in _checkpoint_impl
+    ret = function(*args, **kwargs)
+          ^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/venv/main/lib/python3.12/site-packages/torch/nn/modules/module.py", line 1783, in _wrapped_call_impl
+    return self._call_impl(*args, **kwargs)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/venv/main/lib/python3.12/site-packages/torch/nn/modules/module.py", line 1794, in _call_impl
+    return forward_call(*args, **kwargs)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/venv/main/lib/python3.12/site-packages/transformers/models/qwen3_5/modeling_qwen3_5.py", line 898, in forward
+    hidden_states = self.mlp(hidden_states)
+                    ^^^^^^^^^^^^^^^^^^^^^^^
+  File "/venv/main/lib/python3.12/site-packages/torch/nn/modules/module.py", line 1783, in _wrapped_call_impl
+    return self._call_impl(*args, **kwargs)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/venv/main/lib/python3.12/site-packages/torch/nn/modules/module.py", line 1794, in _call_impl
+    return forward_call(*args, **kwargs)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/venv/main/lib/python3.12/site-packages/transformers/models/qwen3_5/modeling_qwen3_5.py", line 823, in forward
+    down_proj = self.down_proj(self.act_fn(self.gate_proj(x)) * self.up_proj(x))
+                ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/venv/main/lib/python3.12/site-packages/torch/nn/modules/module.py", line 1783, in _wrapped_call_impl
+    return self._call_impl(*args, **kwargs)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/venv/main/lib/python3.12/site-packages/torch/nn/modules/module.py", line 1794, in _call_impl
+    return forward_call(*args, **kwargs)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/workspace/p1/QwenMosaic/src/mmllm/mosaic_qwen.py", line 439, in forward
+    d = F.linear(F.linear(xin, self.lora_A), self.lora_B)
+        ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+torch.AcceleratorError: CUDA error: the launch timed out and was terminated
+Search for `cudaErrorLaunchTimeout' in https://docs.nvidia.com/cuda/cuda-runtime-api/group__CUDART__TYPES.html for more information.
+
