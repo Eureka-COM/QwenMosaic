@@ -45,6 +45,20 @@ from mmllm.store import open_store  # noqa: E402
 from mq_stage1 import add_conversion_args, add_row_args, conversion_config, row_packer  # noqa: E402
 
 
+@torch.no_grad()
+def target_nll(head, h: torch.Tensor, tgt: torch.Tensor, chunk: int, amp) -> torch.Tensor:
+    """The teacher's loss on the actual next token at every position: (B, T) from h (B, T, d)."""
+    B, T, d = h.shape
+    hf, tf = h.reshape(-1, d), tgt.reshape(-1)
+    out = torch.empty(tf.shape[0], device=h.device, dtype=torch.float32)
+    for a in range(0, tf.shape[0], chunk):
+        with amp:
+            lg = head(hf[a:a + chunk])
+        out[a:a + chunk] = F.cross_entropy(lg.float(), tf[a:a + chunk], reduction="none")
+        del lg
+    return out.view(B, T)
+
+
 def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--model", required=True)
@@ -76,6 +90,12 @@ def main() -> None:
                          "every layer is still the original with probability max(0, 1 - t / (share * steps)), drawn anew each "
                          "step; after that, and in every evaluation and in what is saved, all layers are Mosaics blocks")
     ap.add_argument("--hidden-weight", type=float, default=0.0)
+    ap.add_argument("--cos-weight", type=float, default=0.0,
+                    help="add cos_weight * (1 - cosine(student, teacher)) of the final hidden states at the scored "
+                         "positions (the cosine term of Puzzle's global distillation; works with gradient checkpointing)")
+    ap.add_argument("--mask-teacher-nll", type=float, default=None,
+                    help="score only positions where the teacher's loss on the actual next token is at most this "
+                         "(8 = the 'hard' positions of the 27B report, where the teacher itself is far off, are left out)")
     ap.add_argument("--loss-chunk", type=int, default=128, help="positions per vocabulary projection in the loss")
     ap.add_argument("--grad-checkpoint", action="store_true")
     ap.add_argument("--eval-every", type=int, default=200)
@@ -187,7 +207,7 @@ def main() -> None:
     last_save = time.time()
     t_log, tok_log = time.time(), tokens
     stopped = "done"
-    agg = {"kl": 0.0, "ce": 0.0, "hid": 0.0, "n": 0}
+    agg = {"kl": 0.0, "ce": 0.0, "hid": 0.0, "cos": 0.0, "masked": 0.0, "n": 0}
     P = min(args.positions, args.seq_len - 1)
     gen = torch.Generator(device="cpu").manual_seed(args.seed + 17)
     gen_prog = torch.Generator(device="cpu").manual_seed(args.seed + 29)
@@ -203,13 +223,27 @@ def main() -> None:
         for _ in range(args.accum):
             ids = packer.batch(args.bsz).to(device)
             B, T = ids.shape
-            sel = torch.stack([torch.randperm(T - 1, generator=gen)[:P] for _ in range(B)]).to(device)   # (B, P)
-            rows = torch.arange(B, device=device)[:, None]
-            target = ids[rows, sel + 1].reshape(-1)
             mq.fixed_skip()
             with amp:
                 h_t, outs_t = teacher.hidden(ids, layer_outputs=args.hidden_weight > 0)
-                ht_sel = h_t[rows, sel].reshape(B * P, -1)
+            if args.mask_teacher_nll is not None:
+                nll_t = target_nll(teacher.lm_head(), h_t[:, :-1], ids[:, 1:], chunk=args.loss_chunk * 2, amp=amp)
+                keep = nll_t <= args.mask_teacher_nll                                   # (B, T-1)
+                agg["masked"] += 1.0 - float(keep.float().mean())
+                cand = []
+                for b in range(B):
+                    c = keep[b].nonzero().squeeze(1).cpu()
+                    cand.append(c[torch.randperm(len(c), generator=gen)])
+                n_sel = min(P, min(len(c) for c in cand))
+                sel = torch.stack([c[:n_sel] for c in cand]).to(device)               # (B, n_sel)
+                del nll_t, keep
+            else:
+                sel = torch.stack([torch.randperm(T - 1, generator=gen)[:P] for _ in range(B)]).to(device)   # (B, P)
+            n_sel = sel.shape[1]
+            rows = torch.arange(B, device=device)[:, None]
+            target = ids[rows, sel + 1].reshape(-1)
+            with amp:
+                ht_sel = h_t[rows, sel].reshape(B * n_sel, -1)
             del h_t
             mq.sample_skip(step, args.seed, quantum=args.skip_quantum)
             if args.progressive > 0:
@@ -223,7 +257,7 @@ def main() -> None:
                         h_s = hidden_states(model, ids)
                 else:
                     h_s, outs_s = hidden_states(model, ids), None
-                hs_sel = h_s[rows, sel].reshape(B * P, -1)
+                hs_sel = h_s[rows, sel].reshape(B * n_sel, -1)
             hid = None
             if outs_s is not None:
                 hid = torch.zeros((), device=device)
@@ -234,10 +268,16 @@ def main() -> None:
             # The vocabulary projection of the sampled positions is positions x 248k x 4 bytes per
             # tensor (0.5 GB at 512 positions, and the loss needs half a dozen of them): computed a
             # chunk of positions at a time, with the same gradient (see vocab_loss_backward).
+            extra = None if hid is None else hid * (args.hidden_weight / args.accum)
+            if args.cos_weight > 0:
+                cos = (1.0 - F.cosine_similarity(hs_sel.float(), ht_sel.float(), dim=-1)).mean()
+                agg["cos"] += cos.item()
+                term = cos * (args.cos_weight / args.accum)
+                extra = term if extra is None else extra + term
             kl, ce = vocab_loss_backward(model.lm_head, teacher.lm_head(), hs_sel, ht_sel, target,
                                          ce_weight=args.ce_weight, kl_weight=args.kl_weight, scale=1.0 / args.accum,
                                          chunk=args.loss_chunk, amp=amp,
-                                         extra=None if hid is None else hid * (args.hidden_weight / args.accum))
+                                         extra=extra)
             hid = float(hid) if hid is not None else 0.0
             if not math.isfinite(kl) or not math.isfinite(ce) or not math.isfinite(hid):
                 prog.log("nonfinite", step, kl=kl, ce=ce)
@@ -258,10 +298,11 @@ def main() -> None:
             now = time.time()
             n = max(agg["n"], 1)
             prog.log("step", step, tokens=tokens, kl=round(agg["kl"] / n, 5), ce=round(agg["ce"] / n, 4),
-                     hidden=round(agg["hid"] / n, 5), lr=round(opt.param_groups[0]["lr"], 7),
+                     hidden=round(agg["hid"] / n, 5), cos=round(agg["cos"] / n, 5), masked=round(agg["masked"] / n, 4),
+                     lr=round(opt.param_groups[0]["lr"], 7),
                      tok_per_s=round((tokens - tok_log) / max(now - t_log, 1e-6), 1),
                      **({"orig_layers": round(kept_sum / n, 1)} if args.progressive > 0 else {}), **gpu_stats(detail=early))
-            agg = {"kl": 0.0, "ce": 0.0, "hid": 0.0, "n": 0}
+            agg = {"kl": 0.0, "ce": 0.0, "hid": 0.0, "cos": 0.0, "masked": 0.0, "n": 0}
             kept_sum = 0
             t_log, tok_log = now, tokens
         if step % args.eval_every == 0 and step < total_steps:
