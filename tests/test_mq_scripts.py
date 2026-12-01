@@ -548,3 +548,60 @@ def test_a_stopped_stage2_run_saves_before_it_ends(tiny_dir, tmp_path):
     assert res["status"] == "budget" and 1 <= res["step"] < 100000
     meta = json.loads((s2 / "delta" / "mq_config.json").read_text())
     assert meta["extra"]["step"] == res["step"]
+
+
+def test_full_conversion_study_options(tiny_dir, tmp_path):
+    """plan-full-conversion-0p8b.md: the fixed evaluation set, a constant learning rate, the block unit
+    of stage 1, chosen layers, the long memory's plain key and the memories' own rate in stage 2."""
+    model, data, topics = tiny_dir / "model", tiny_dir / "docs.jsonl", tiny_dir / "topics_fresh.jsonl"
+    es = tmp_path / "evalset.pt"
+    _run("mq_evalset.py", "--model", model, "--kind", f"docs={data}", "--kind", f"topics={topics}", "--trained", "docs",
+         "--docs", 300, "--holdout", 20, "--rows", 3, "--seq-len", 48, "--out", es)
+    blob = torch.load(es)
+    assert set(blob["rows"]) == {"docs", "topics"} and tuple(blob["rows"]["docs"].shape) == (3, 48)
+    assert blob["meta"]["kinds"]["docs"]["held_out_docs"] == 20
+    common = ["--model", model, "--data", data, "--seq-len", 48, "--bsz", 2, "--eval-rows", 2, "--log-every", 1,
+              "--device", "cpu", "--docs", 300, "--holdout-docs", 20, "--evalset", es, "--evalset-rows", 2]
+
+    # stage 1, block unit, constant rate, layers 1 and 3 only, plain long key
+    s1 = tmp_path / "s1b"
+    _run("mq_stage1.py", *common, *CONV, "--replace", "layers:1,3", "--long-key-feature", "plain", "--unit", "block",
+         "--lora-r", 2, "--lr-schedule", "constant", "--steps", 6, "--eval-every", 3, "--lr", "3e-3", "--warmup", 2,
+         "--out", s1)
+    ev = _events(s1)
+    assert ev[-1]["event"] == "done"
+    lrs = [e["lr"] for e in ev if e["event"] == "step"]
+    assert lrs[-1] == lrs[2] == 3e-3                                   # held after the warm-up
+    steps = [e for e in ev if e["event"] == "step"]
+    assert steps[-1]["loss"] < steps[0]["loss"]
+    ese = [e for e in ev if e["event"] == "evalset"]
+    assert ese[-1]["final"] and set(ese[-1]["by_kind"]) == {"docs", "topics"}
+    assert len(ese[-1]["by_kind"]["docs"]["row_kl"]) == 3 and len(ese[0]["kl_by_kind"]) == 2
+    assert ese[-1]["kl_trained"] == ese[-1]["by_kind"]["docs"]["kl"]
+    meta = json.loads((s1 / "delta" / "mq_config.json").read_text())
+    assert meta["mq_config"]["layers"] == [1, 3] and meta["mq_config"]["long_key_feature"] == "plain"
+    assert meta["lora"]                                               # the block's FFN LoRA is saved
+    res = json.loads((s1 / "result.json").read_text())
+    assert "by_kind" in res["eval"]["evalset"]
+
+    # stage 2 from it, memories at their own rate
+    s2 = tmp_path / "s2m"
+    _run("mq_stage2.py", *common, "--delta-in", s1 / "delta", "--steps", 4, "--eval-every", 2, "--positions", 16,
+         "--lora-r", 2, "--lr", "1e-3", "--lr-mem", "3e-3", "--lr-schedule", "constant", "--warmup", 1, "--out", s2)
+    ev2 = _events(s2)
+    assert ev2[-1]["event"] == "done"
+    run = json.loads((s2 / "run.json").read_text())
+    assert run["lr_mem"] == 3e-3 and run["mq_config"]["layers"] == [1, 3]
+
+    # stage 2 without stage 1 (A0)
+    s2z = tmp_path / "s2z"
+    _run("mq_stage2.py", *common, *CONV, "--replace", "all", "--steps", 2, "--eval-every", 100, "--positions", 16,
+         "--lora-r", 2, "--out", s2z)
+    assert json.loads((s2z / "run.json").read_text())["mq_config"]["layers"] == list(range(8))
+
+    # the comparison against the control (two controls: s1 twice is not needed, s2 and s2z are runs of one evaluation set)
+    out = json.loads(_run("mq_compare.py", "--control", f"F0a={s2}", "--control", f"F0b={s2z}", "--run", f"A={s2}",
+                          "--evalset", es))
+    assert out["trained"] == ["docs"] and out["untrained"] == ["topics"]
+    a = out["runs"]["A"]
+    assert a["verdict"] in ("worked", "no effect", "worse", "between") and len(a["ci95"]) == 2

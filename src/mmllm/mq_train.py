@@ -76,9 +76,15 @@ class Budget:
         return self.max is not None and self.max > 0 and self.minutes() > max(self.max - self.reserve, self.max * 0.9)
 
 
-def lr_at(step: int, total: int, lr: float, warmup: int, min_ratio: float) -> float:
+def lr_at(step: int, total: int, lr: float, warmup: int, min_ratio: float, schedule: str = "cosine") -> float:
+    """Linear warm-up, then cosine decay to lr * min_ratio ("cosine") or the peak held ("constant").
+    A constant rate keeps a run's loss curve comparable with longer runs: under cosine the late
+    flattening mixes "nothing left to learn" with "the rate went to its floor"."""
     if step < warmup:
         return lr * (step + 1) / max(1, warmup)
+    if schedule == "constant":
+        return lr
+    assert schedule == "cosine", schedule
     p = min(1.0, (step - warmup) / max(1, total - warmup))
     return lr * (min_ratio + (1 - min_ratio) * 0.5 * (1 + math.cos(math.pi * p)))
 
@@ -326,3 +332,65 @@ def vocab_loss_backward(student_head, teacher_head, hs_sel, ht_sel, target, *, c
     else:
         hs_sel.backward(leaf.grad)
     return kl_sum / n, ce_sum / n
+
+
+# ── the fixed evaluation set (plan-full-conversion-0p8b.md, item 1) ──
+
+def load_evalset(path) -> tuple[dict[str, torch.Tensor], dict]:
+    """({kind: LongTensor (rows, T)}, meta) written by scripts/mq_evalset.py."""
+    blob = torch.load(path, map_location="cpu")
+    return dict(blob["rows"]), blob["meta"]
+
+
+@torch.no_grad()
+def evaluate_set(mq: MosaicQwen, teacher: Teacher, evalset: dict[str, torch.Tensor], device,
+                 rows_per_kind: int | None = None, chunk: int | None = None) -> dict:
+    """Per kind of text: KL(teacher || student), next-token losses, PPL ratio and top-1 agreement,
+    plus every row's KL and loss difference (the paired bootstrap of scripts/mq_compare.py works
+    on rows). rows_per_kind: the first N rows only (cheap evaluations during training)."""
+    if chunk is None:
+        chunk = 256 if torch.device(device).type == "cuda" else 48
+    was_training = mq.model.training
+    mq.model.eval()
+    mq.fixed_skip()
+    out = {}
+    for kind, rows in evalset.items():
+        if rows_per_kind:
+            rows = rows[:rows_per_kind]
+        row_kl, row_dnll, row_top1, n_pos = [], [], [], 0
+        s = {"kl": 0.0, "nll_student": 0.0, "nll_teacher": 0.0, "top1": 0.0}
+        for r in range(rows.shape[0]):
+            ids = rows[r:r + 1].to(device)
+            h_t, _ = teacher.hidden(ids)
+            h_s = hidden_states(mq.model, ids)
+            tgt = ids[0, 1:]
+            h_t, h_s = h_t[0, :-1], h_s[0, :-1]
+            rk = rn_s = rn_t = ra = 0.0
+            for c in range(0, tgt.shape[0], chunk):
+                kl, nll_s, nll_t, agree = kl_nll(mq.model.lm_head(h_s[c:c + chunk]), teacher.lm_head()(h_t[c:c + chunk]),
+                                                 tgt[c:c + chunk])
+                rk += kl.sum().item(); rn_s += nll_s.sum().item(); rn_t += nll_t.sum().item(); ra += agree.sum().item()
+            n = tgt.shape[0]
+            row_kl.append(round(rk / n, 5)); row_dnll.append(round((rn_s - rn_t) / n, 5)); row_top1.append(round(ra / n, 4))
+            s["kl"] += rk; s["nll_student"] += rn_s; s["nll_teacher"] += rn_t; s["top1"] += ra
+            n_pos += n
+        m = {k: round(v / max(n_pos, 1), 5) for k, v in s.items()}
+        m["ppl_ratio"] = round(math.exp(m["nll_student"] - m["nll_teacher"]), 4)
+        m.update(rows=rows.shape[0], positions=n_pos, row_kl=row_kl, row_dnll=row_dnll, row_top1=row_top1)
+        out[kind] = m
+    if was_training:
+        mq.model.train()
+    return out
+
+
+def evalset_summary(res: dict, trained: list[str] | None = None) -> dict:
+    """Mean KL / PPL ratio over the trained kinds and over the others (unweighted mean of kinds)."""
+    def mean(kinds, key):
+        v = [res[k][key] for k in kinds]
+        return round(sum(v) / len(v), 5) if v else None
+    kinds = list(res)
+    tr = [k for k in kinds if trained is None or k in trained]
+    un = [k for k in kinds if trained is not None and k not in trained]
+    return {"kl_trained": mean(tr, "kl"), "ppl_ratio_trained": mean(tr, "ppl_ratio"),
+            "kl_untrained": mean(un, "kl"), "ppl_ratio_untrained": mean(un, "ppl_ratio"),
+            "kl_by_kind": {k: res[k]["kl"] for k in kinds}}

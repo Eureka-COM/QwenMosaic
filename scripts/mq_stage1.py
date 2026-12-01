@@ -31,8 +31,9 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 from mmllm import official  # noqa: E402
 from mmllm.mosaic_qwen import MQConfig, convert_to_mosaic_qwen  # noqa: E402
 from mmllm.mq_data import load_source, make_packer, sep_token_id  # noqa: E402
-from mmllm.mq_train import (Budget, Progress, Teacher, evaluate, gpu_stats, load_base, load_optimizer,  # noqa: E402
-                            lr_at, pick_device, pick_dtype, resume_point, save_optimizer, write_json)
+from mmllm.mq_train import (Budget, Progress, Teacher, evaluate, evaluate_set, evalset_summary, gpu_stats,  # noqa: E402
+                            load_base, load_evalset, load_optimizer, lr_at, pick_device, pick_dtype, resume_point,
+                            save_optimizer, write_json)
 from mmllm.store import open_store  # noqa: E402
 
 
@@ -45,7 +46,9 @@ def add_conversion_args(ap: argparse.ArgumentParser) -> None:
     ap.add_argument("--skip", type=int, default=d.skip)
     ap.add_argument("--random-skip", type=int, default=d.random_skip)
     ap.add_argument("--layout", default=d.layout, choices=["flat", "short_flat", "short_long_cluster"])
-    ap.add_argument("--replace", default="attention", choices=["attention", "all"])
+    ap.add_argument("--replace", default="attention", help="attention | all | layers:i,j,... (exactly those layers)")
+    ap.add_argument("--long-key-feature", default=None, choices=["leaky_average", "plain"],
+                    help="the long memory's key (default: upstream MMv2's)")
     ap.add_argument("--init-seed", type=int, default=42)
     # rows of several documents (plan section 10, step 2)
     ap.add_argument("--bias", default="causal", choices=["causal", "doc_causal"],
@@ -61,11 +64,24 @@ def add_row_args(ap: argparse.ArgumentParser) -> None:
     ap.add_argument("--cluster-size", type=int, default=60, help="documents per cluster on average (--rows cluster)")
     ap.add_argument("--holdout-frac", type=float, default=0.05, help="share of the documents, as whole clusters, kept for evaluation")
     ap.add_argument("--cluster-cache", default=None, help="directory where the clusters are kept between runs")
+    ap.add_argument("--holdout-docs", type=int, default=64,
+                    help="documents per source kept away from training (the last ones read; --rows random). Use the "
+                         "same --docs and --holdout-docs as scripts/mq_evalset.py so its rows are never trained on")
+
+
+def add_schedule_args(ap: argparse.ArgumentParser) -> None:
+    ap.add_argument("--lr-schedule", default="cosine", choices=["cosine", "constant"],
+                    help="after the warm-up: cosine decay to lr * --lr-min-ratio, or the peak held")
+    ap.add_argument("--evalset", default=None, help="the fixed evaluation set (scripts/mq_evalset.py), measured with every evaluation")
+    ap.add_argument("--evalset-rows", type=int, default=16, help="rows per kind in the evaluations during training "
+                    "(the last evaluation uses all of them)")
 
 
 def row_packer(args, tok, sources, max_doc=None):
     kw = ({"cluster_size": args.cluster_size, "holdout_frac": args.holdout_frac, "cache_dir": args.cluster_cache}
           if args.rows == "cluster" else {})
+    if args.rows != "cluster":
+        kw["holdout"] = args.holdout_docs
     return make_packer(args.rows, tok, sources, args.seq_len, seed=args.seed, max_doc=max_doc, **kw)
 
 
@@ -81,7 +97,8 @@ def conversion_config(args, tok=None) -> MQConfig:
     return MQConfig.from_upstream_mmv2(
         n_short_heads=args.short_heads, n_long_heads=args.long_heads, head_dim=args.head_dim, window=args.window,
         skip=args.skip, random_skip=args.random_skip, layout=args.layout, replace=args.replace,
-        init_seed=args.init_seed, base_model=args.model, **docs)
+        init_seed=args.init_seed, base_model=args.model,
+        **({"long_key_feature": args.long_key_feature} if getattr(args, "long_key_feature", None) else {}), **docs)
 
 
 def main() -> None:
@@ -120,8 +137,14 @@ def main() -> None:
     ap.add_argument("--init", default="upstream", choices=["upstream", "teacher-ov", "teacher-ovk"],
                     help="where the memories start: upstream's random values, or the original mixer's weights "
                          "(values and output; with -ovk the keys too). See mmllm/teacher_init.py")
+    ap.add_argument("--unit", default="layer", choices=["layer", "block"],
+                    help="layer: the memories learn the original mixer's output (RADLADS step 1). block: the whole "
+                         "converted block (memories + its FFN through LoRA + norms) learns the original layer's output, "
+                         "on the original model's input to that layer")
+    ap.add_argument("--lora-r", type=int, default=32, help="--unit block: rank of the LoRA on the block's FFN")
     add_conversion_args(ap)
     add_row_args(ap)
+    add_schedule_args(ap)
     args = ap.parse_args()
 
     device = pick_device(args.device)
@@ -133,15 +156,28 @@ def main() -> None:
 
     model, tok = load_base(args.model, dtype, device)
     mq = convert_to_mosaic_qwen(model, conversion_config(args, tok), keep_teacher=True)
-    params = mq.set_trainable(memories=True, norms=not args.no_train_norms, lora=False)
+    block_unit = args.unit == "block"
+    if block_unit:
+        mq.add_lora(r=args.lora_r)
+    mq.set_trainable(memories=True, norms=not args.no_train_norms, lora=False)
+    norm_names = ("attention_norm", "short_norm", "cluster_norm") + (("ffn_norm",) if block_unit else ())
     by_layer = {i: [p for m in l.memories() for p in m.parameters()] +
-                   ([] if args.no_train_norms else [p for n in ("attention_norm", "short_norm", "cluster_norm") if getattr(l.block, n, None) is not None
+                   ([] if args.no_train_norms else [p for n in norm_names if getattr(l.block, n, None) is not None
                                                     for p in getattr(l.block, n).parameters()])
                 for i, l in mq.layers.items()}
-    # stage 1 never changes ffn_norm (the FFN is not part of the local loss)
-    for l in mq.layers.values():
-        l.block.ffn_norm.weight.requires_grad_(False)
+    if block_unit:          # the LoRA of the converted blocks' FFN (other layers' LoRA stays zero and frozen)
+        for key, w in mq.lora.items():
+            li = int(key.split(".")[1])
+            if li in by_layer:
+                by_layer[li] += [w.lora_A, w.lora_B]
+    else:                   # the layer unit never changes ffn_norm (the FFN is not part of its loss)
+        for l in mq.layers.values():
+            l.block.ffn_norm.weight.requires_grad_(False)
+    for p in mq.model.parameters():
+        p.requires_grad_(False)
     params = [p for ps in by_layer.values() for p in ps]
+    for p in params:
+        p.requires_grad_(True)
     opt = torch.optim.AdamW(params, lr=args.lr, betas=(0.9, 0.95), weight_decay=0.0)
 
     sources = [load_source(s, args.docs) for s in args.data]
@@ -150,6 +186,7 @@ def main() -> None:
     tokens_per_step = args.bsz * args.seq_len
     total_steps = int(args.tokens // tokens_per_step) if args.tokens else args.steps
     teacher = Teacher(mq)
+    evalset, evalset_meta = load_evalset(args.evalset) if args.evalset else (None, None)
     init_report = None
     if args.init != "upstream" and not args.resume:
         from mmllm.teacher_init import calibrate_value_scale, teacher_init
@@ -176,7 +213,8 @@ def main() -> None:
             "memory_parameters": mq.num_memory_parameters(), "trainable": sum(p.numel() for p in params),
             "attention_parameters_in_student": len(mq.attention_parameters()),
             "data": packer.describe(), "total_steps": total_steps, "tokens_per_step": tokens_per_step,
-            "init": args.init, "init_report": init_report}
+            "init": args.init, "init_report": init_report, "unit": args.unit, "lr_schedule": args.lr_schedule,
+            "evalset": args.evalset}
     write_json(out / "run.json", info)
     prog.log("start", step, layers=mq.cfg.layers, memory_parameters=info["memory_parameters"],
              total_steps=total_steps, backends=info["backends"],
@@ -190,18 +228,37 @@ def main() -> None:
         if store is not None:
             store.push(out / "delta")
 
-    def run_eval() -> dict:
+    def run_eval(final: bool = False) -> dict:
         m = evaluate(mq, teacher, eval_rows, device)
         prog.log("eval", step, tokens=tokens, **m, **gpu_stats())
+        if evalset is not None:
+            es = evaluate_set(mq, teacher, evalset, device, rows_per_kind=None if final else args.evalset_rows)
+            summ = evalset_summary(es, evalset_meta.get("trained"))
+            prog.log("evalset", step, tokens=tokens, final=final, **summ,
+                     **({"by_kind": es} if final else {}))
+            m["evalset"] = {"summary": summ, **({"by_kind": es} if final else {})}
         return m
 
     losses: dict[int, float] = {}
 
-    def local_step(i, x, mixed, _out):
+    def local_step(i, x, mixed, out):
         with torch.enable_grad():
-            pred = mq.layers[i].memory_residual(x.detach())
-            target = mixed.detach().float()
-            loss = (pred.float() - target).pow(2).mean() / target.pow(2).mean().clamp_min(1e-12)
+            if block_unit:
+                # the converted block on the original model's input to the layer, against the original
+                # layer's output; the error is measured on what the layer adds (out - x), as the layer unit does
+                st = mq.state
+                st.teacher = False                   # LoRA on (it is off in teacher mode)
+                try:
+                    pred = mq.layers[i](x.detach())
+                finally:
+                    st.teacher = True
+                xd = x.detach().float()
+                target = out.detach().float() - xd
+                pred = pred.float() - xd
+            else:
+                pred = mq.layers[i].memory_residual(x.detach()).float()
+                target = mixed.detach().float()
+            loss = (pred - target).pow(2).mean() / target.pow(2).mean().clamp_min(1e-12)
             loss.backward()
         losses[i] = loss.item()
 
@@ -214,7 +271,7 @@ def main() -> None:
         if budget.exhausted():
             stopped = "budget"
             break
-        lr = lr_at(step, total_steps, args.lr, args.warmup, args.lr_min_ratio)
+        lr = lr_at(step, total_steps, args.lr, args.warmup, args.lr_min_ratio, args.lr_schedule)
         if resumed_step is not None:                 # no optimizer state: ease back in
             lr *= min(1.0, (step - resumed_step + 1) / 20)
         for g in opt.param_groups:
@@ -248,7 +305,7 @@ def main() -> None:
             prog.log("saved", step, tokens=tokens)
 
     mq.fixed_skip()
-    last_eval = run_eval()
+    last_eval = run_eval(final=True)
     save(stopped)
     write_json(out / "result.json", {"stage": 1, "status": stopped, "step": step, "total_steps": total_steps,
                                      "tokens": tokens, "eval": last_eval, "minutes": round(budget.minutes(), 1),

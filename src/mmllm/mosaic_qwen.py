@@ -79,7 +79,7 @@ class MQConfig:
     long_key_feature: str = "leaky_average"
     recurrence_chunk_size: int = 1024
     recurrence_padding: int = 256
-    replace: str = "attention"        # "attention" | "all"
+    replace: str = "attention"        # "attention" | "all" | "layers:3,7,11" (exactly those layers)
     # What the memories may read in a row of several documents (upstream attn_bias_type):
     #   "causal"      short and long read the whole row
     #   "doc_causal"  short and long read the current document only; documents end at
@@ -476,6 +476,22 @@ def layer_types(text_cfg) -> list[str]:
     return list(lt) if lt else ["full_attention"] * text_cfg.num_hidden_layers
 
 
+def replaced_layers(replace: str, kinds: list[str]) -> set[int]:
+    """Which layers a conversion replaces: every softmax-attention layer ("attention"), every
+    layer ("all"), or the listed ones ("layers:3,7,11")."""
+    if replace == "attention":
+        return {i for i, k in enumerate(kinds) if k == "full_attention"}
+    if replace == "all":
+        return set(range(len(kinds)))
+    if replace.startswith("layers:"):
+        out = {int(x) for x in replace.split(":", 1)[1].split(",") if x.strip()}
+        bad = sorted(i for i in out if not 0 <= i < len(kinds))
+        if bad or not out:
+            raise ValueError(f"replace={replace!r}: layers must be in 0..{len(kinds) - 1}")
+        return out
+    raise ValueError(f"replace={replace!r}: expected 'attention', 'all' or 'layers:i,j,...'")
+
+
 _ATTENTION_PARAM_NAMES = ("q_proj", "k_proj", "v_proj", "o_proj", "q_norm", "k_norm")
 
 
@@ -859,7 +875,7 @@ def convert_to_mosaic_qwen(model: nn.Module, mq: MQConfig | None = None, keep_te
     text = _text_model(model)
     tcfg = text.config
     kinds = layer_types(tcfg)
-    assert mq.replace in ("attention", "all"), mq.replace
+    wanted = replaced_layers(mq.replace, kinds)
     ocfg = official_config(tcfg, mq, max_seq_len=max_seq_len)
     state = MQState(mq)
     device = next(model.parameters()).device
@@ -870,7 +886,7 @@ def convert_to_mosaic_qwen(model: nn.Module, mq: MQConfig | None = None, keep_te
         torch.manual_seed(mq.init_seed)
         for i, layer in enumerate(text.layers):
             kind = kinds[i]
-            if not (kind == "full_attention" or mq.replace == "all"):
+            if i not in wanted:
                 continue
             block = MosaicBlock(ocfg, layer_id=i)
             block.init_weights(None, factor=official.layer_init_factor(ocfg.init_method, i, ocfg.n_layers, ocfg.dim))

@@ -402,8 +402,9 @@ def context_row(case: dict, k: int, unrelated: bool = False) -> tuple[list[int],
     return ctx + case["target"], len(ctx)
 
 
-def make_packer(kind: str, tok, sources, seq_len: int, seed: int = 0, max_doc: int | None = None, **cluster_kw):
+def make_packer(kind: str, tok, sources, seq_len: int, seed: int = 0, max_doc: int | None = None, holdout: int = 64,
+                **cluster_kw):
     if kind == "cluster":
         return ClusterRowPacker(tok, sources, seq_len, seed=seed, max_doc=max_doc, **cluster_kw)
     assert kind == "random", kind
-    return RowPacker(tok, sources, seq_len, seed=seed, max_doc=max_doc)
+    return RowPacker(tok, sources, seq_len, seed=seed, max_doc=max_doc, holdout=holdout)

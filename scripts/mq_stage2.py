@@ -39,10 +39,11 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from mmllm import official  # noqa: E402
 from mmllm.mosaic_qwen import MQConfig, convert_to_mosaic_qwen  # noqa: E402
 from mmllm.mq_data import load_source  # noqa: E402
-from mmllm.mq_train import (Budget, Progress, Teacher, evaluate, gpu_stats, hidden_states, load_base,  # noqa: E402
-                            lr_at, pick_device, pick_dtype, resume_point, save_optimizer, vocab_loss_backward, write_json)
+from mmllm.mq_train import (Budget, Progress, Teacher, evaluate, evaluate_set, evalset_summary, gpu_stats,  # noqa: E402
+                            hidden_states, load_base, load_evalset, lr_at, pick_device, pick_dtype, resume_point,
+                            save_optimizer, vocab_loss_backward, write_json)
 from mmllm.store import open_store  # noqa: E402
-from mq_stage1 import add_conversion_args, add_row_args, conversion_config, row_packer  # noqa: E402
+from mq_stage1 import add_conversion_args, add_row_args, add_schedule_args, conversion_config, row_packer  # noqa: E402
 
 
 @torch.no_grad()
@@ -78,6 +79,7 @@ def main() -> None:
     ap.add_argument("--tokens", type=float, default=None)
     ap.add_argument("--steps", type=int, default=200)
     ap.add_argument("--lr", type=float, default=1e-4, help="memories, norms and LoRA")
+    ap.add_argument("--lr-mem", type=float, default=None, help="the memories' own rate (default: --lr); norms and LoRA keep --lr")
     ap.add_argument("--lr-base", type=float, default=1e-5, help="base weights (--train all)")
     ap.add_argument("--lr-min-ratio", type=float, default=0.1)
     ap.add_argument("--warmup", type=int, default=50)
@@ -113,6 +115,7 @@ def main() -> None:
     ap.add_argument("--docs", type=int, default=200_000)
     add_conversion_args(ap)
     add_row_args(ap)
+    add_schedule_args(ap)
     args = ap.parse_args()
     if args.grad_checkpoint and args.hidden_weight > 0:
         ap.error("--hidden-weight needs the layer outputs, which gradient checkpointing does not keep")
@@ -150,9 +153,13 @@ def main() -> None:
         mq.load_delta(src)
     mq.set_trainable(memories=True, norms=True, lora=args.train == "mem+lora", base=args.train == "all")
     fast_ids = {id(p) for p in mq.memory_parameters() + mq.norm_parameters() + mq.lora_parameters()}
+    mem_ids = {id(p) for p in mq.memory_parameters()}
     fast = [p for p in model.parameters() if p.requires_grad and id(p) in fast_ids]
     slow = [p for p in model.parameters() if p.requires_grad and id(p) not in fast_ids]
     groups = [{"params": fast, "lr": args.lr, "base_lr": args.lr}]
+    if args.lr_mem is not None:
+        groups = [{"params": [p for p in fast if id(p) in mem_ids], "lr": args.lr_mem, "base_lr": args.lr_mem},
+                  {"params": [p for p in fast if id(p) not in mem_ids], "lr": args.lr, "base_lr": args.lr}]
     if slow:
         groups.append({"params": slow, "lr": args.lr_base, "base_lr": args.lr_base})
     opt = torch.optim.AdamW(groups, betas=(0.9, 0.95), weight_decay=0.0)
@@ -164,6 +171,7 @@ def main() -> None:
     sources = [load_source(s, args.docs) for s in args.data]
     packer = row_packer(args, tok, sources, max_doc=args.max_doc)
     eval_rows = packer.eval_rows(args.eval_rows)
+    evalset, evalset_meta = load_evalset(args.evalset) if args.evalset else (None, None)
     tokens_per_step = args.bsz * args.seq_len * args.accum
     total_steps = int(args.tokens // tokens_per_step) if args.tokens else args.steps
 
@@ -179,7 +187,8 @@ def main() -> None:
             "memory_parameters": mq.num_memory_parameters(), "lora_parameters": sum(p.numel() for p in mq.lora_parameters()),
             "trainable": sum(p.numel() for p in trainable), "teacher": "separate copy" if separate is not None else "shared weights",
             "attention_parameters_in_student": len(mq.attention_parameters()),
-            "data": packer.describe(), "total_steps": total_steps, "tokens_per_step": tokens_per_step}
+            "data": packer.describe(), "total_steps": total_steps, "tokens_per_step": tokens_per_step,
+            "lr_schedule": args.lr_schedule, "lr_mem": args.lr_mem, "evalset": args.evalset}
     write_json(out / "run.json", info)
     prog.log("start", step, layers=mq.cfg.layers, trainable=info["trainable"], total_steps=total_steps,
              backends=info["backends"], delta_in=src, train=args.train,
@@ -194,9 +203,14 @@ def main() -> None:
         if store is not None:
             store.push(out / "delta")
 
-    def run_eval() -> dict:
+    def run_eval(final: bool = False) -> dict:
         m = evaluate(mq, teacher, eval_rows, device, layer_mse=separate is None)
         prog.log("eval", step, tokens=tokens, **m, **gpu_stats(detail=True))
+        if evalset is not None:
+            es = evaluate_set(mq, teacher, evalset, device, rows_per_kind=None if final else args.evalset_rows)
+            summ = evalset_summary(es, evalset_meta.get("trained"))
+            prog.log("evalset", step, tokens=tokens, final=final, **summ, **({"by_kind": es} if final else {}))
+            m["evalset"] = {"summary": summ, **({"by_kind": es} if final else {})}
         return m
 
     amp = torch.autocast("cuda", dtype=torch.bfloat16) if device.type == "cuda" else torch.autocast("cpu", enabled=False)
@@ -218,7 +232,7 @@ def main() -> None:
             break
         ease = min(1.0, (step - resumed_step + 1) / 20) if resumed_step is not None else 1.0
         for g in opt.param_groups:
-            g["lr"] = lr_at(step, total_steps, g["base_lr"], args.warmup, args.lr_min_ratio) * ease
+            g["lr"] = lr_at(step, total_steps, g["base_lr"], args.warmup, args.lr_min_ratio, args.lr_schedule) * ease
         model.train()
         for _ in range(args.accum):
             ids = packer.batch(args.bsz).to(device)
@@ -312,7 +326,7 @@ def main() -> None:
             prog.log("saved", step, tokens=tokens)
 
     mq.fixed_skip()
-    last_eval = run_eval()
+    last_eval = run_eval(final=True)
     save(stopped)
     write_json(out / "result.json", {"stage": 2, "status": stopped, "step": step, "total_steps": total_steps,
                                      "tokens": tokens, "eval": last_eval, "minutes": round(budget.minutes(), 1),
