@@ -876,3 +876,17 @@ def test_t1_gdn_horizon_caps_the_decay(tiny_dir, tmp_path):
     mq.save_delta(tmp_path / "d")
     meta = json.loads((tmp_path / "d" / "mq_config.json").read_text())
     assert json.dumps(meta).count('"gdn_horizon": 3') == 1
+
+
+def test_t1_gdn_horizon_through_the_scripts(tiny_dir, tmp_path):
+    """--gdn-horizon reaches the delta from stage 1 and is kept by stage 2 (which rebuilds from the delta)."""
+    out, s2 = tmp_path / "s1", tmp_path / "s2"
+    _run("mq_stage1.py", "--model", tiny_dir / "model", "--data", tiny_dir / "docs.jsonl", "--seq-len", 48, "--bsz", 2,
+         "--eval-rows", 2, "--log-every", 1, "--device", "cpu", *CONV, "--replace", "all", "--layout", "short_flat",
+         "--long-key-feature", "plain", "--linear-short", "gdn", "--init", "gdn", "--no-train-norms", "--gdn-horizon", 5,
+         "--freeze-gdn-short", "--unit", "block", "--steps", 3, "--eval-every", 100, "--out", out)
+    assert json.loads((out / "delta" / "mq_config.json").read_text())["mq_config"]["gdn_horizon"] == 5
+    _run("mq_stage2.py", "--model", tiny_dir / "model", "--data", tiny_dir / "docs.jsonl", "--seq-len", 48, "--bsz", 2,
+         "--eval-rows", 2, "--log-every", 1, "--device", "cpu", *CONV, "--delta-in", out / "delta", "--freeze-gdn-short",
+         "--steps", 2, "--eval-every", 100, "--out", s2)
+    assert json.loads((s2 / "delta" / "mq_config.json").read_text())["mq_config"]["gdn_horizon"] == 5
