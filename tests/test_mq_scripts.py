@@ -738,3 +738,59 @@ def test_t1_gdn_short_memory_reproduces_the_original(tiny_dir, tmp_path):
     assert gdn_keys and long_keys
     assert all(torch.equal(a[k], b[k]) for k in gdn_keys)
     assert any(not torch.equal(a[k], b[k]) for k in long_keys)
+
+
+def test_r2_options_sinks_lora_scope_keep_best_ablation(tiny_dir, tmp_path):
+    """R2: the short memory's sinks change what it reads; --lora-scope attention trains only the LoRA of
+    the attention layers; --keep-best writes best_delta; the ablation reports GDN and attention layers apart."""
+    from safetensors.torch import load_file
+    from mmllm.mosaic_qwen import MQConfig, convert_to_mosaic_qwen
+    from transformers import AutoModelForCausalLM
+    # sinks: the first token is read by a far query only when sinks are on
+    model = AutoModelForCausalLM.from_pretrained(tiny_dir / "model", dtype=torch.float32).eval()
+    rows = torch.randint(10, 300, (1, 40))
+    outs = []
+    for sinks in (0, 2):
+        cfg = MQConfig(n_short_heads=2, n_long_heads=0, head_dim=16, window=8, skip=4, random_skip=0, replace="attention",
+                       short_sinks=sinks)
+        m = AutoModelForCausalLM.from_pretrained(tiny_dir / "model", dtype=torch.float32).eval()
+        convert_to_mosaic_qwen(m, cfg)
+        with torch.no_grad():
+            outs.append(m(input_ids=rows, use_cache=False).logits)
+    assert torch.allclose(outs[0][:, :8], outs[1][:, :8], atol=1e-5)     # inside the window nothing changes
+    assert not torch.allclose(outs[0][:, 20:], outs[1][:, 20:], atol=1e-5)
+
+    es = tmp_path / "evalset.pt"
+    _run("mq_evalset.py", "--model", tiny_dir / "model", "--kind", f"docs={tiny_dir / 'docs.jsonl'}",
+         "--kind", f"topics={tiny_dir / 'topics_fresh.jsonl'}", "--trained", "docs", "--docs", 300, "--holdout", 20,
+         "--rows", 2, "--seq-len", 48, "--out", es)
+    common = ["--model", tiny_dir / "model", "--data", tiny_dir / "docs.jsonl", "--seq-len", 48, "--bsz", 2,
+              "--eval-rows", 2, "--log-every", 1, "--device", "cpu", *CONV]
+    s1 = tmp_path / "s1"
+    _run("mq_stage1.py", *common, "--replace", "all", "--layout", "short_flat", "--long-key-feature", "plain",
+         "--linear-short", "gdn", "--init", "gdn", "--freeze-gdn-short", "--short-sinks", 2, "--unit", "block",
+         "--lora-r", 4, "--steps", 3, "--eval-every", 100, "--out", s1)
+    assert json.loads((s1 / "delta" / "mq_config.json").read_text())["mq_config"]["short_sinks"] == 2
+    s2 = tmp_path / "s2"
+    _run("mq_stage2.py", *common, "--delta-in", s1 / "delta", "--freeze-gdn-short", "--lora-scope", "attention",
+         "--keep-best", "--lora-r", 4, "--evalset", es, "--evalset-rows", 2, "--steps", 4, "--eval-every", 2, "--out", s2)
+    assert (s2 / "best_delta" / "mq_config.json").exists()
+
+    def sd(d):
+        meta = json.loads((d / "mq_config.json").read_text())
+        w = {}
+        for s in meta["shards"]:
+            w.update(load_file(str(d / s)))
+        return w
+    a, b = sd(s1 / "delta"), sd(s2 / "delta")
+    kinds = AutoModelForCausalLM.from_pretrained(tiny_dir / "model").config.layer_types
+    lora = [k for k in b if "lora_" in k]
+    gdn_lora = [k for k in lora if kinds[int(k.split("layers.")[1].split(".")[0])] == "linear_attention"]
+    att_lora = [k for k in lora if kinds[int(k.split("layers.")[1].split(".")[0])] == "full_attention"]
+    assert gdn_lora and att_lora
+    assert all(k not in a or torch.equal(a[k], b[k]) for k in gdn_lora if "lora_B" in k)
+    assert any(b[k].abs().sum() > 0 for k in att_lora if "lora_B" in k)
+
+    r = json.loads(_run("mq_ablate_long.py", "--model", tiny_dir / "model", "--delta", s2 / "delta", "--evalset", es,
+                        "--rows", 2, "--device", "cpu").strip().splitlines()[-1])
+    assert {"long_zeroed", "long_zeroed_gdn", "long_zeroed_attn"} <= set(r)

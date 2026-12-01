@@ -71,6 +71,8 @@ class MQConfig:
     n_long_heads: int = 16
     head_dim: int = 128
     window: int = 256                 # short memory: the last `window` tokens
+    short_sinks: int = 0              # short memory also reads the first N tokens of the row ("attention sinks";
+                                      # training and evaluation masks only, "causal" rows; not in generation)
     skip: int = 64                    # long memory: at least `skip` tokens back
     random_skip: int = 192            # training: add U{0..random_skip} to the skip each step
     layout: str = "flat"
@@ -176,6 +178,8 @@ class MQState:
         return torch.tensor(official.tokens_to_seq_lens(t, self.mq.eos_token_id), dtype=torch.long, device=device)
 
     def _documents(self, B: int, T: int, device) -> tuple:
+        if self.mq.short_sinks:
+            raise NotImplementedError("short_sinks works with attn_bias_type 'causal' rows only")
         lens = self.doc_lens(B, T, device)
         key = (B, T, str(device), self.mq.window, self.skip(), self.cluster_off, tuple(lens.tolist()))
         if self._doc is None or self._doc[0] != key:
@@ -203,7 +207,8 @@ class MQState:
             q_lens = torch.tensor([T], device=device)
             m = {}
             if self.mq.n_short_heads:
-                m["short"] = memory_mask("short", False, tokens, q_lens, "causal", window=self.mq.window)
+                m["short"] = (_short_sink_mask(T, self.mq.window, self.mq.short_sinks, device) if self.mq.short_sinks
+                              else memory_mask("short", False, tokens, q_lens, "causal", window=self.mq.window))
             if self.mq.n_long_heads:
                 m["long"] = memory_mask("long", False, tokens, q_lens, "causal", skip=self.skip())
             self._masks[key] = m
@@ -900,6 +905,15 @@ def _deltanet_in_fp32(dn: nn.Module) -> None:
         return out.to(x.dtype), c
 
     dn.forward = types.MethodType(forward, dn)
+
+
+def _short_sink_mask(T: int, window: int, sinks: int, device):
+    """The short memory's mask with sinks: the off-one window of upstream ("short", see_self=False)
+    plus the first `sinks` positions of the row. window_size stays the window (the memory's n)."""
+    def mod(b, h, q_idx, kv_idx):
+        return (q_idx > kv_idx) & ((q_idx < kv_idx + window) | (kv_idx < sinks))
+    bm = official._mask._create_block_mask(mod, None, None, T, T, device)
+    return official.FlexAttentionBias(bm, bias_type="causal", window_size=window)
 
 
 class GDNShort(nn.Module):

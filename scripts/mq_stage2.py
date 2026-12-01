@@ -61,6 +61,11 @@ def target_nll(head, h: torch.Tensor, tgt: torch.Tensor, chunk: int, amp) -> tor
     return out.view(B, T)
 
 
+def _text_cfg(model):
+    cfg = model.config
+    return getattr(cfg, "text_config", None) or cfg
+
+
 def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--model", required=True)
@@ -72,6 +77,10 @@ def main() -> None:
     ap.add_argument("--train", default="mem+lora", choices=["mem", "mem+lora", "all"])
     ap.add_argument("--lora-r", type=int, default=32)
     ap.add_argument("--lora-alpha", type=float, default=None)
+    ap.add_argument("--lora-scope", default="all", choices=["all", "attention"],
+                    help="attention: only the LoRA of the layers that were softmax attention trains (the others stay as loaded)")
+    ap.add_argument("--keep-best", action="store_true",
+                    help="also save the delta with the lowest evalset KL (trained kinds) to OUT/best_delta")
     ap.add_argument("--seq-len", type=int, default=2048)
     ap.add_argument("--max-doc", type=int, default=None)
     ap.add_argument("--bsz", type=int, default=4)
@@ -155,6 +164,13 @@ def main() -> None:
     if src:
         mq.load_delta(src)
     mq.set_trainable(memories=True, norms=True, lora=args.train == "mem+lora", base=args.train == "all")
+    if args.lora_scope == "attention":
+        kinds = list(getattr(_text_cfg(model), "layer_types", []) or [])
+        for key, w in mq.lora.items():
+            li = int(key.split(".")[1])
+            if li >= len(kinds) or kinds[li] != "full_attention":
+                for p in (w.lora_A, w.lora_B):
+                    p.requires_grad_(False)
     if getattr(args, "freeze_gdn_short", False):     # T1: the copied Gated DeltaNets stay as they are
         for l in mq.layers.values():
             if type(l.block.short_memory).__name__ == "GDNShort":
@@ -216,6 +232,18 @@ def main() -> None:
         if store is not None:
             store.push(out / "delta")
 
+    best = {"kl": float("inf")}
+
+    def keep_best(summ: dict) -> None:
+        kl = summ.get("kl_trained")
+        if not args.keep_best or kl is None or kl >= best["kl"]:
+            return
+        best["kl"] = kl
+        mq.save_delta(out / "best_delta", dtype=torch.bfloat16 if args.save_dtype == "bf16" else None,
+                      shard_mb=args.shard_mb, extra={"stage": 2, "step": step, "tokens": tokens, "tag": "best",
+                                                     "kl_trained": kl, "train": args.train, "seq_len": args.seq_len})
+        prog.log("best", step, tokens=tokens, kl_trained=kl)
+
     def run_eval(final: bool = False) -> dict:
         if not dd.main:                          # the first process evaluates; the others wait for it
             dd.barrier()
@@ -227,6 +255,7 @@ def main() -> None:
                               rows_per_kind=(args.evalset_final_rows or None) if final else args.evalset_rows)
             summ = evalset_summary(es, evalset_meta.get("trained"))
             prog.log("evalset", step, tokens=tokens, final=final, **summ, **({"by_kind": es} if final else {}))
+            keep_best(summ)
             m["evalset"] = {"summary": summ, **({"by_kind": es} if final else {})}
         dd.barrier()
         return m

@@ -54,6 +54,8 @@ def add_conversion_args(ap: argparse.ArgumentParser) -> None:
                     help="deltanet: the short memory of the layers that were Gated DeltaNet is upstream's DeltaNet (M+); "
                          "gdn: it is a copy of the layer's own Gated DeltaNet (T1)")
     ap.add_argument("--linear-short-heads", type=int, default=None)
+    ap.add_argument("--short-sinks", type=int, default=0,
+                    help="the short memory also reads the first N tokens of the row (attention sinks)")
     ap.add_argument("--freeze-gdn-short", action="store_true",
                     help="with --linear-short gdn: the copied Gated DeltaNets are not trained (only the new parts are)")
     # rows of several documents (plan section 10, step 2)
@@ -106,6 +108,7 @@ def conversion_config(args, tok=None) -> MQConfig:
         skip=args.skip, random_skip=args.random_skip, layout=args.layout, replace=args.replace,
         init_seed=args.init_seed, base_model=args.model,
         linear_short=getattr(args, "linear_short", "mosaics"), linear_short_heads=getattr(args, "linear_short_heads", None),
+        short_sinks=getattr(args, "short_sinks", 0),
         **({"long_key_feature": args.long_key_feature} if getattr(args, "long_key_feature", None) else {}), **docs)
 
 

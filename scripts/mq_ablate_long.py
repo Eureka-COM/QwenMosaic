@@ -3,7 +3,9 @@ again with every converted layer's long (and cluster) memory set to output 0.
 
     python scripts/mq_ablate_long.py --model M --delta RUN/delta --evalset evalset.pt [--rows 16]
 
-Prints one JSON line: {"as_trained": summary, "long_zeroed": summary, "delta_kl_trained": ...}.
+Prints one JSON line: {"as_trained": summary, "long_zeroed": summary (every converted layer),
+"long_zeroed_gdn" / "long_zeroed_attn": only the layers that were Gated DeltaNet / softmax attention,
+"delta_kl_trained": ...}.
 """
 
 from __future__ import annotations
@@ -42,10 +44,30 @@ def main() -> None:
     teacher = Teacher(mq)
     evalset, es_meta = load_evalset(args.evalset)
     trained = es_meta.get("trained")
-    a = evalset_summary(evaluate_set(mq, teacher, evalset, device, rows_per_kind=args.rows), trained)
-    zero_long_outputs(mq)
-    b = evalset_summary(evaluate_set(mq, teacher, evalset, device, rows_per_kind=args.rows), trained)
-    out = {"as_trained": a, "long_zeroed": b}
+    def run():
+        return evalset_summary(evaluate_set(mq, teacher, evalset, device, rows_per_kind=args.rows), trained)
+
+    saved = {i: [m.proj_out.weight.detach().clone() for m in (l.block.long_memory, l.block.cluster_memory) if m is not None]
+             for i, l in mq.layers.items()}
+
+    def restore():
+        with torch.no_grad():
+            for i, l in mq.layers.items():
+                for m, w in zip([m for m in (l.block.long_memory, l.block.cluster_memory) if m is not None], saved[i]):
+                    m.proj_out.weight.copy_(w)
+
+    a = run()
+    out = {"as_trained": a}
+    groups = {"long_zeroed": list(mq.layers),
+              "long_zeroed_gdn": [i for i, l in mq.layers.items() if l.block_type == "linear_attention"],
+              "long_zeroed_attn": [i for i, l in mq.layers.items() if l.block_type == "full_attention"]}
+    for name, layers in groups.items():
+        if not layers:
+            continue
+        zero_long_outputs(mq, layers)
+        out[name] = run()
+        restore()
+    b = out["long_zeroed"]
     for k in ("kl_trained", "kl_untrained"):
         if k in a and k in b and a[k] is not None and b[k] is not None:
             out["delta_" + k] = round(b[k] - a[k], 5)
