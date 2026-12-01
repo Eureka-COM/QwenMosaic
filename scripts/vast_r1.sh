@@ -55,8 +55,12 @@ if [ ! -f "$ES" ]; then
     --kind "owm=$D/open-web-math" --trained cosmo,chat,wiki-ja,code || { log "evalset failed"; exit 1; }
 fi
 python - "$R/evalset.json" "$W/p0/runs/evalset.json" <<'E' || { log "evalset differs from P0's: stopping"; exit 1; }
-import json, sys
-a, b = (json.load(open(p))["kinds"] for p in sys.argv[1:])
+import json, os, sys
+# P0's checksums (docs/results/p0-2026-12-01.md; P0 did not upload evalset.json)
+P0 = {"cosmo": "9db2c1ad477166f4", "chat": "cc6b14c980c93390", "wiki-ja": "a27e03b076013289", "code": "a9de477a5a7f6cd2",
+      "finemath": "2c338d10297b11f8", "wiki-en": "f9503d4a6447c6cf", "owm": "c1822ba75421680a"}
+a = json.load(open(sys.argv[1]))["kinds"]
+b = json.load(open(sys.argv[2]))["kinds"] if os.path.exists(sys.argv[2]) else {k: {"sha256": v} for k, v in P0.items()}
 bad = [k for k in b if a.get(k, {}).get("sha256") != b[k]["sha256"]]
 print("evalset matches P0" if not bad else f"evalset differs: {bad}")
 sys.exit(1 if bad else 0)
