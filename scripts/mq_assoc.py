@@ -94,9 +94,12 @@ def labels_prompts(tok, shots: int, n_prompts: int, seed: int, n_cats: int = 4):
 
 
 @torch.no_grad()
-def logits_of(model, ids, device):
-    x = torch.tensor([ids], device=device)
-    return model(input_ids=x, use_cache=False).logits[0].float()
+def logits_at(model, ids, device, positions):
+    """Logits at the given positions only (the whole vocabulary at every position of a 6,000-token
+    prompt would be several GB)."""
+    from mmllm.mq_train import hidden_states
+    h = hidden_states(model, torch.tensor([ids], device=device))[0]
+    return model.lm_head(h[positions]).float()
 
 
 def run_model(model, tok, device, args) -> dict:
@@ -105,15 +108,18 @@ def run_model(model, tok, device, args) -> dict:
         right = total = 0
         lp, lens = [], []
         for ids, spans in pairs_prompts(tok, n, args.n_pairs_prompts, args.queries, args.seed):
-            lg = logits_of(model, ids, device)
+            pos = [p for a, b in spans for p in range(a - 1, b - 1)]
+            lg = logits_at(model, ids, device, torch.tensor(pos, device=device))
             logp = F.log_softmax(lg, -1)
             lens.append(len(ids))
+            i = 0
             for a, b in spans:
                 tgt = torch.tensor(ids[a:b], device=device)
-                pred = lg[a - 1:b - 1].argmax(-1)
+                pred = lg[i:i + b - a].argmax(-1)
                 right += int(bool((pred == tgt).all()))
                 total += 1
-                lp.append(logp[a - 1:b - 1].gather(-1, tgt[:, None]).sum().item())
+                lp.append(logp[i:i + b - a].gather(-1, tgt[:, None]).sum().item())
+                i += b - a
         res["pairs"][n] = {"accuracy": round(right / total, 4), "mean_logp": round(sum(lp) / len(lp), 3),
                            "queries": total, "tokens_mean": round(sum(lens) / len(lens))}
         print(json.dumps({"pairs": n, **res["pairs"][n]}), flush=True)
@@ -121,7 +127,7 @@ def run_model(model, tok, device, args) -> dict:
         right = total = 0
         lens = []
         for ids, cand, good in labels_prompts(tok, k, args.n_label_prompts, args.seed):
-            lg = logits_of(model, ids, device)[-1]
+            lg = logits_at(model, ids, device, torch.tensor([len(ids) - 1], device=device))[0]
             best = cand[int(lg[cand].argmax())]
             right += int(best == good)
             total += 1
