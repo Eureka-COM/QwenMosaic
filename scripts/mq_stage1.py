@@ -54,6 +54,8 @@ def add_conversion_args(ap: argparse.ArgumentParser) -> None:
                     help="deltanet: the short memory of the layers that were Gated DeltaNet is upstream's DeltaNet (M+); "
                          "gdn: it is a copy of the layer's own Gated DeltaNet (T1)")
     ap.add_argument("--linear-short-heads", type=int, default=None)
+    ap.add_argument("--freeze-gdn-short", action="store_true",
+                    help="with --linear-short gdn: the copied Gated DeltaNets are not trained (only the new parts are)")
     # rows of several documents (plan section 10, step 2)
     ap.add_argument("--bias", default="causal", choices=["causal", "doc_causal"],
                     help="doc_causal: short and long memories read the current document only")
@@ -167,7 +169,9 @@ def main() -> None:
         mq.add_lora(r=args.lora_r)
     mq.set_trainable(memories=True, norms=not args.no_train_norms, lora=False)
     norm_names = ("attention_norm", "short_norm", "cluster_norm") + (("ffn_norm",) if block_unit else ())
-    by_layer = {i: [p for m in l.memories() for p in m.parameters()] +
+    frozen = ({id(p) for l in mq.layers.values() if type(l.block.short_memory).__name__ == "GDNShort"
+               for p in l.block.short_memory.parameters()} if getattr(args, "freeze_gdn_short", False) else set())
+    by_layer = {i: [p for m in l.memories() for p in m.parameters() if id(p) not in frozen] +
                    ([] if args.no_train_norms else [p for n in norm_names if getattr(l.block, n, None) is not None
                                                     for p in getattr(l.block, n).parameters()])
                 for i, l in mq.layers.items()}

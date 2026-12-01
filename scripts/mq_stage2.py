@@ -155,7 +155,12 @@ def main() -> None:
     if src:
         mq.load_delta(src)
     mq.set_trainable(memories=True, norms=True, lora=args.train == "mem+lora", base=args.train == "all")
-    fast_ids = {id(p) for p in mq.memory_parameters() + mq.norm_parameters() + mq.lora_parameters()}
+    if getattr(args, "freeze_gdn_short", False):     # T1: the copied Gated DeltaNets stay as they are
+        for l in mq.layers.values():
+            if type(l.block.short_memory).__name__ == "GDNShort":
+                for p in l.block.short_memory.parameters():
+                    p.requires_grad_(False)
+    fast_ids = {id(p) for p in mq.memory_parameters() + mq.norm_parameters() + mq.lora_parameters() if p.requires_grad}
     mem_ids = {id(p) for p in mq.memory_parameters()}
     fast = [p for p in model.parameters() if p.requires_grad and id(p) in fast_ids]
     slow = [p for p in model.parameters() if p.requires_grad and id(p) not in fast_ids]

@@ -712,3 +712,29 @@ def test_t1_gdn_short_memory_reproduces_the_original(tiny_dir, tmp_path):
     init = [e for e in _events(out) if e["event"] == "init"][0]
     assert init["long_zeroed"] == 6 and init["short_error"]["mean"] < 1e-6
     assert json.loads((out / "delta" / "mq_config.json").read_text())["mq_config"]["linear_short"] == "gdn"
+    # the long-memory ablation script runs on that delta: with the long memories already at zero, nothing changes
+    es = tmp_path / "evalset.pt"
+    _run("mq_evalset.py", "--model", tiny_dir / "model", "--kind", f"docs={tiny_dir / 'docs.jsonl'}",
+         "--kind", f"topics={tiny_dir / 'topics_fresh.jsonl'}", "--trained", "docs", "--docs", 300, "--holdout", 20,
+         "--rows", 2, "--seq-len", 48, "--out", es)
+    r = json.loads(_run("mq_ablate_long.py", "--model", tiny_dir / "model", "--delta", out / "delta", "--evalset", es,
+                        "--rows", 2, "--device", "cpu").strip().splitlines()[-1])
+    assert set(r) >= {"as_trained", "long_zeroed", "delta_kl_trained"}
+    # stage 2 with the copied GDNs frozen: they come out unchanged, the long memories move
+    from safetensors.torch import load_file
+    s2 = tmp_path / "s2"
+    _run("mq_stage2.py", "--model", tiny_dir / "model", "--data", tiny_dir / "docs.jsonl", "--seq-len", 48, "--bsz", 2,
+         "--eval-rows", 2, "--log-every", 1, "--device", "cpu", *CONV, "--delta-in", out / "delta", "--freeze-gdn-short",
+         "--steps", 3, "--eval-every", 100, "--out", s2)
+    def sd(d):
+        meta = json.loads((d / "mq_config.json").read_text())
+        w = {}
+        for s in meta["shards"]:
+            w.update(load_file(str(d / s)))
+        return w
+    a, b = sd(out / "delta"), sd(s2 / "delta")
+    gdn_keys = [k for k in a if ".short_memory.gdn." in k]
+    long_keys = [k for k in a if ".long_memory." in k]
+    assert gdn_keys and long_keys
+    assert all(torch.equal(a[k], b[k]) for k in gdn_keys)
+    assert any(not torch.equal(a[k], b[k]) for k in long_keys)
