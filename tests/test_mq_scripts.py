@@ -794,3 +794,34 @@ def test_r2_options_sinks_lora_scope_keep_best_ablation(tiny_dir, tmp_path):
     r = json.loads(_run("mq_ablate_long.py", "--model", tiny_dir / "model", "--delta", s2 / "delta", "--evalset", es,
                         "--rows", 2, "--device", "cpu").strip().splitlines()[-1])
     assert {"long_zeroed", "long_zeroed_gdn", "long_zeroed_attn"} <= set(r)
+
+
+def test_t1_gdn_shared_no_copy(tiny_dir, tmp_path):
+    """--gdn-shared: the GDN layers' short memory runs the original module (no copy): same logits as the
+    original with the long memories at zero, no GDN weights among the student's parameters or in the delta."""
+    from mmllm.gdn_inject import zero_long_outputs
+    from mmllm.mosaic_qwen import MQConfig, convert_to_mosaic_qwen
+    from transformers import AutoModelForCausalLM
+    load = lambda: AutoModelForCausalLM.from_pretrained(tiny_dir / "model", dtype=torch.float32).eval()
+    rows = torch.randint(10, 300, (2, 24))
+    with torch.no_grad():
+        want = load()(input_ids=rows).logits
+    model = load()
+    gdn = [i for i, t in enumerate(model.config.layer_types) if t == "linear_attention"]
+    cfg = MQConfig(n_short_heads=2, n_long_heads=2, head_dim=16, window=8, skip=4, random_skip=0,
+                   replace="layers:" + ",".join(map(str, gdn)), layout="short_flat", long_key_feature="plain",
+                   linear_short="gdn", gdn_shared=True)
+    mq = convert_to_mosaic_qwen(model, cfg)
+    zero_long_outputs(mq, gdn)
+    with torch.no_grad():
+        got = model(input_ids=rows, use_cache=False).logits
+    assert torch.allclose(got, want, atol=1e-4)
+    sm = mq.layers[gdn[0]].block.short_memory
+    assert sm.module is mq.state.orig[gdn[0]].linear_attn and not list(sm.parameters())
+    mq.save_delta(tmp_path / "d")
+    from safetensors.torch import load_file
+    meta = json.loads((tmp_path / "d" / "mq_config.json").read_text())
+    keys = [k for s in meta["shards"] for k in load_file(str(tmp_path / "d" / s))]
+    assert not [k for k in keys if "linear_attn" in k or ".gdn." in k]
+    m2 = convert_to_mosaic_qwen(load(), cfg)
+    m2.load_delta(str(tmp_path / "d"))

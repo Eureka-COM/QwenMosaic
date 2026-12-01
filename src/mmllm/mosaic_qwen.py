@@ -99,6 +99,9 @@ class MQConfig:
     #   block starts as the original layer once its long memory outputs 0 (gdn_inject.zero_long_outputs).
     linear_short: str = "mosaics"
     linear_short_heads: int | None = None
+    #   gdn_shared = True (with linear_short "gdn"): the short memory runs the original layer's own GDN module
+    #   (no copy, never trained, not saved in deltas): for large models, where a copy of every GDN costs memory.
+    gdn_shared: bool = False
     init_seed: int = 42
     base_model: str = ""
     upstream_commit: str = ""
@@ -920,11 +923,23 @@ class GDNShort(nn.Module):
     """T1 short memory: a copy of the layer's own Qwen3.5 Gated DeltaNet behind the upstream memory
     interface forward(x, mask, pos, cache) -> (out, cache). It reads the whole row as the original
     layer does (no restart at document ends: the teacher's GDN does not restart either). It runs in
-    float32 outside autocast (flash-linear-attention's kernels want one dtype). No generation cache."""
+    float32 outside autocast (flash-linear-attention's kernels want one dtype). No generation cache.
+    shared=True: it holds the original module itself, outside the module tree (no parameters of its
+    own, nothing saved), and runs it in the model's dtype as the original layer does."""
 
-    def __init__(self, gdn: nn.Module):
+    def __init__(self, gdn: nn.Module, shared: bool = False):
         super().__init__()
-        self.gdn = gdn
+        self.shared = shared
+        if shared:
+            object.__setattr__(self, "_gdn", gdn)
+            for p in gdn.parameters():
+                p.requires_grad_(False)
+        else:
+            self.gdn = gdn
+
+    @property
+    def module(self) -> nn.Module:
+        return self._gdn if self.shared else self.gdn
 
     def init_cache(self, bsz, max_seq_len, dtype, device):
         return None
@@ -935,12 +950,15 @@ class GDNShort(nn.Module):
     def forward(self, x, mask, pos, cache=None):
         if cache is not None:
             raise NotImplementedError("generation with a GDN short memory (T1) is not supported yet: use use_cache=False")
-        dt = next(self.gdn.parameters()).dtype
-        if x.is_cuda:
+        g = self.module
+        dt = next(g.parameters()).dtype
+        if self.shared:
+            out = g(x.to(dt))
+        elif x.is_cuda:
             with torch.autocast("cuda", enabled=False):
-                out = self.gdn(x.to(dt))
+                out = g(x.to(dt))
         else:
-            out = self.gdn(x.to(dt))
+            out = g(x.to(dt))
         if isinstance(out, tuple):
             out = out[0]
         return out.to(x.dtype), cache
@@ -989,7 +1007,8 @@ def convert_to_mosaic_qwen(model: nn.Module, mq: MQConfig | None = None, keep_te
             assert ff.w1.weight.shape == mlp.gate_proj.weight.shape, (ff.w1.weight.shape, mlp.gate_proj.weight.shape)
             ff.w1.weight, ff.w3.weight, ff.w2.weight = mlp.gate_proj.weight, mlp.up_proj.weight, mlp.down_proj.weight
             if kind == "linear_attention" and mq.linear_short == "gdn":
-                block.short_memory = GDNShort(copy.deepcopy(layer.linear_attn))
+                block.short_memory = (GDNShort(layer.linear_attn, shared=True) if mq.gdn_shared
+                                      else GDNShort(copy.deepcopy(layer.linear_attn)))
             # the new parts: memories and norms (never .to() the whole block: its FFN is shared)
             for name in ("short_memory", "long_memory", "cluster_memory", "attention_norm", "short_norm", "cluster_norm",
                          "ffn_norm"):
