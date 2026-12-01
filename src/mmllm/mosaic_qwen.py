@@ -880,6 +880,25 @@ def _qwen_norm_weight(norm: nn.Module) -> torch.Tensor:
     raise ValueError(f"{type(norm).__name__} is not an RMSNorm of the form gain * x / rms(x)")
 
 
+def _deltanet_in_fp32(dn: nn.Module) -> None:
+    """Run an upstream DeltaNet memory in float32 whatever the surrounding autocast: under bf16
+    autocast its projections come out in bf16 while its log-decay is float32, and
+    flash-linear-attention's chunked kernel (0.4.x) then fails to compile ("Both operands must be
+    same dtype"). The upstream module is not changed; only this instance's forward is wrapped."""
+    import types
+    inner = type(dn).forward
+
+    def forward(self, x, mask, pos, cache=None):
+        if x.is_cuda:
+            with torch.autocast("cuda", enabled=False):
+                out, c = inner(self, x.float(), mask, pos, cache)
+        else:
+            out, c = inner(self, x.float(), mask, pos, cache)
+        return out.to(x.dtype), c
+
+    dn.forward = types.MethodType(forward, dn)
+
+
 def convert_to_mosaic_qwen(model: nn.Module, mq: MQConfig | None = None, keep_teacher: bool = True,
                            memory_dtype: torch.dtype = torch.float32, max_seq_len: int = 4096) -> MosaicQwen:
     """Replace the attention layers of a Qwen3.5 / Qwen3.8 model by official MosaicBlocks.
@@ -934,6 +953,8 @@ def convert_to_mosaic_qwen(model: nn.Module, mq: MQConfig | None = None, keep_te
                     if n is not None:
                         n.weight.copy_(_qwen_norm_weight(layer.input_layernorm))
                 block.ffn_norm.weight.copy_(_qwen_norm_weight(layer.post_attention_layernorm))
+            if type(block.short_memory).__name__ == "DeltaNet":
+                _deltanet_in_fp32(block.short_memory)
             wrapper = MosaicQwenLayer(block, state, i, kind)
             if keep_teacher:
                 state.orig[i] = layer
