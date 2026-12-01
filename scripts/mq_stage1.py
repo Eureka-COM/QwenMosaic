@@ -74,7 +74,8 @@ def add_schedule_args(ap: argparse.ArgumentParser) -> None:
                     help="after the warm-up: cosine decay to lr * --lr-min-ratio, or the peak held")
     ap.add_argument("--evalset", default=None, help="the fixed evaluation set (scripts/mq_evalset.py), measured with every evaluation")
     ap.add_argument("--evalset-rows", type=int, default=16, help="rows per kind in the evaluations during training "
-                    "(the last evaluation uses all of them)")
+                    "(the last evaluation uses --evalset-final-rows)")
+    ap.add_argument("--evalset-final-rows", type=int, default=0, help="rows per kind in the last evaluation (0 = all)")
 
 
 def row_packer(args, tok, sources, max_doc=None):
@@ -232,7 +233,8 @@ def main() -> None:
         m = evaluate(mq, teacher, eval_rows, device)
         prog.log("eval", step, tokens=tokens, **m, **gpu_stats())
         if evalset is not None:
-            es = evaluate_set(mq, teacher, evalset, device, rows_per_kind=None if final else args.evalset_rows)
+            es = evaluate_set(mq, teacher, evalset, device,
+                              rows_per_kind=(args.evalset_final_rows or None) if final else args.evalset_rows)
             summ = evalset_summary(es, evalset_meta.get("trained"))
             prog.log("evalset", step, tokens=tokens, final=final, **summ,
                      **({"by_kind": es} if final else {}))

@@ -207,7 +207,8 @@ def main() -> None:
         m = evaluate(mq, teacher, eval_rows, device, layer_mse=separate is None)
         prog.log("eval", step, tokens=tokens, **m, **gpu_stats(detail=True))
         if evalset is not None:
-            es = evaluate_set(mq, teacher, evalset, device, rows_per_kind=None if final else args.evalset_rows)
+            es = evaluate_set(mq, teacher, evalset, device,
+                              rows_per_kind=(args.evalset_final_rows or None) if final else args.evalset_rows)
             summ = evalset_summary(es, evalset_meta.get("trained"))
             prog.log("evalset", step, tokens=tokens, final=final, **summ, **({"by_kind": es} if final else {}))
             m["evalset"] = {"summary": summ, **({"by_kind": es} if final else {})}
