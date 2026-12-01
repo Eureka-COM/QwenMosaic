@@ -1,12 +1,10 @@
 #!/bin/bash
-# Rental 1 after P0 (docs/results/p0-2026-12-01.md, "what next"): one machine with 8 GPUs.
+# Rental 1 after P0 (docs/results/p0-2026-12-01.md, sections 3 and 6): one machine with 4 GPUs, two runs in turn.
 #     bash vast_r1.sh
 #
-#   GPUs 0-3  L1        stage 2 from P0-12's block-unit stage 1, constant rate, 300M tokens, 4 processes
-#   GPU 4     M+        GDN layers -> upstream DeltaNet short memory started from the GDN (gdn_inject), long
-#                       memory plain key from zero, short_flat; stage 1 block unit 50M + stage 2 20M
-#   GPU 5     M+ rand   the same without the injection (the DeltaNet starts at upstream's random init)
-#   GPUs 6-7  L1-r128   as L1 with LoRA rank 128 (rank 32 of P0-12 fills its first ranks), 100M tokens, 2 processes
+#   L1        stage 2 from P0-12's block-unit stage 1, constant rate, 300M tokens, 4 processes
+#   L1-r128   as L1 with LoRA rank 128 (rank 32 of P0-12 fills its first ranks), 100M tokens, 4 processes
+# (M+ was dropped: in the one-layer test it was better on the trained kinds but not on the untrained ones.)
 #
 # Every run saves every 5 minutes (with the optimizer) and is resumed from there when it dies (CUDA launch
 # timeouts on the P0 machine); up to 8 attempts. Logs every 5 minutes and each finished run's delta go to the
@@ -70,7 +68,7 @@ S1=(--seq-len 2048 --bsz 8 --short-heads 8 --long-heads 8 --lr 1e-3 --warmup 50 
 S2=(--seq-len 2048 --bsz 8 --short-heads 8 --long-heads 8 --train mem+lora --grad-checkpoint --positions 512
     --lr 1e-4 --warmup 30 --eval-rows 8 --shard-mb 1900 --save-every-min 5 --log-every 10 --lr-schedule constant)
 MPLUS=(--replace all --layout short_flat --long-key-feature plain --linear-short deltanet)
-export OMP_NUM_THREADS=$(( $(nproc) / 8 > 1 ? $(nproc) / 8 : 1 ))
+export OMP_NUM_THREADS=$(( $(nproc) / 4 > 1 ? $(nproc) / 4 : 1 ))
 
 echo -n > "$R/upload_queue.txt"; touch "$R/uploaded.txt"
 uploader() {   # every 5 minutes: logs; and the delta of every finished run in the queue
@@ -115,31 +113,11 @@ job() {   # gpus name script args...: a run resumed from its last save when it d
   [ -f "$out/result.json" ] && echo "$name" >> "$R/upload_queue.txt"
 }
 
-laneL1() {
-  job 0,1,2,3 L1 mq_stage2.py "${S2[@]}" "${STUDY[@]}" --lora-r 32 --delta-in "$S1D" --tokens 300e6 --eval-every 381
-}
-laneMplus() {
-  sleep 30
-  job 4 Mplus-s1 mq_stage1.py "${S1[@]}" "${STUDY[@]}" "${MPLUS[@]}" --unit block --lora-r 32 --init gdn --no-train-norms \
-      --lr-schedule constant --tokens 50e6 --eval-every 610
-  job 4 Mplus-s2 mq_stage2.py "${S2[@]}" "${STUDY[@]}" --lora-r 32 --delta-in "$R/Mplus-s1/delta" --tokens 20e6 --eval-every 305
-}
-laneMrand() {
-  sleep 60
-  job 5 Mrand-s1 mq_stage1.py "${S1[@]}" "${STUDY[@]}" "${MPLUS[@]}" --unit block --lora-r 32 --no-train-norms \
-      --lr-schedule constant --tokens 50e6 --eval-every 610
-  job 5 Mrand-s2 mq_stage2.py "${S2[@]}" "${STUDY[@]}" --lora-r 32 --delta-in "$R/Mrand-s1/delta" --tokens 20e6 --eval-every 305
-}
-laneR128() {
-  sleep 90
-  job 6,7 L1-r128 mq_stage2.py "${S2[@]}" "${STUDY[@]}" --lora-r 128 --delta-in "$S1D" --tokens 100e6 --eval-every 763
-}
-
-# compile the official kernels once before the lanes start
+# compile the official kernels once
 job 0 warmup mq_stage1.py "${S1[@]}" --replace all --steps 10 --eval-every 1000000
-laneL1 & A=$!; laneMplus & B=$!; laneMrand & C=$!; laneR128 & E=$!
-wait $A $B $C $E
-log "all lanes finished"
+job 0,1,2,3 L1 mq_stage2.py "${S2[@]}" "${STUDY[@]}" --lora-r 32 --delta-in "$S1D" --tokens 300e6 --eval-every 381
+job 0,1,2,3 L1-r128 mq_stage2.py "${S2[@]}" "${STUDY[@]}" --lora-r 128 --delta-in "$S1D" --tokens 100e6 --eval-every 381
+log "all runs finished"
 touch "$R/ALL_DONE"
 wait
 log "uploads finished: $(cat "$R/UPLOADS_FINISHED" 2>/dev/null) deltas"
