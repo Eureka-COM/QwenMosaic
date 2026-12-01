@@ -92,6 +92,9 @@ class MQConfig:
     # Memory Mosaics+ with a DeltaNet short memory in the layers that were Gated DeltaNet ("M+"):
     #   linear_short = "deltanet": those layers' short memory is upstream's DeltaNet (window 0),
     #   linear_short_heads of them (None = the GDN's value heads); "mosaics": as every other layer.
+    #   linear_short = "gdn" ("T1"): those layers' short memory is the layer's own Gated DeltaNet,
+    #   copied whole (short convolution + SiLU, q/k unit length, gated RMSNorm included), so the
+    #   block starts as the original layer once its long memory outputs 0 (gdn_inject.zero_long_outputs).
     linear_short: str = "mosaics"
     linear_short_heads: int | None = None
     init_seed: int = 42
@@ -115,8 +118,8 @@ class MQConfig:
 
 def official_config(text_cfg, mq: MQConfig, max_seq_len: int = 4096, kind: str = "full_attention") -> MosaicsConfig:
     """The upstream MosaicsConfig of one converted layer of a Qwen text model (`kind`: what the layer was)."""
-    delta_short = kind == "linear_attention" and mq.linear_short == "deltanet"
-    assert mq.linear_short in ("mosaics", "deltanet"), mq.linear_short
+    delta_short = kind == "linear_attention" and mq.linear_short in ("deltanet", "gdn")
+    assert mq.linear_short in ("mosaics", "deltanet", "gdn"), mq.linear_short
     dim, inter = text_cfg.hidden_size, text_cfg.intermediate_size
     base = int(2 * 4 * dim / 3)                       # upstream FeedForward: int(2 * ffn_exp * dim / 3)
     mult = (inter + 0.5) / base                       # so that int(mult * base) == inter (multiple_of = 1)
@@ -382,8 +385,8 @@ class MosaicQwenLayer(GradientCheckpointingLayer):
 
     def _forward_cached(self, x, pkv):
         st, blk, i = self._st, self.block, self.layer_idx
-        if type(blk.short_memory).__name__ == "DeltaNet":
-            raise NotImplementedError("generation with a DeltaNet short memory (M+) is not supported yet: use use_cache=False")
+        if type(blk.short_memory).__name__ in ("DeltaNet", "GDNShort"):
+            raise NotImplementedError("generation with a DeltaNet / GDN short memory (M+, T1) is not supported yet: use use_cache=False")
         B, T, _ = x.shape
         store = pkv.__dict__.setdefault("_mq", {"layers": {}})
         entry = store["layers"].get(i)
@@ -899,6 +902,36 @@ def _deltanet_in_fp32(dn: nn.Module) -> None:
     dn.forward = types.MethodType(forward, dn)
 
 
+class GDNShort(nn.Module):
+    """T1 short memory: a copy of the layer's own Qwen3.5 Gated DeltaNet behind the upstream memory
+    interface forward(x, mask, pos, cache) -> (out, cache). It reads the whole row as the original
+    layer does (no restart at document ends: the teacher's GDN does not restart either). It runs in
+    float32 outside autocast (flash-linear-attention's kernels want one dtype). No generation cache."""
+
+    def __init__(self, gdn: nn.Module):
+        super().__init__()
+        self.gdn = gdn
+
+    def init_cache(self, bsz, max_seq_len, dtype, device):
+        return None
+
+    def init_weights(self, *args, **kwargs):
+        return None
+
+    def forward(self, x, mask, pos, cache=None):
+        if cache is not None:
+            raise NotImplementedError("generation with a GDN short memory (T1) is not supported yet: use use_cache=False")
+        dt = next(self.gdn.parameters()).dtype
+        if x.is_cuda:
+            with torch.autocast("cuda", enabled=False):
+                out = self.gdn(x.to(dt))
+        else:
+            out = self.gdn(x.to(dt))
+        if isinstance(out, tuple):
+            out = out[0]
+        return out.to(x.dtype), cache
+
+
 def convert_to_mosaic_qwen(model: nn.Module, mq: MQConfig | None = None, keep_teacher: bool = True,
                            memory_dtype: torch.dtype = torch.float32, max_seq_len: int = 4096) -> MosaicQwen:
     """Replace the attention layers of a Qwen3.5 / Qwen3.8 model by official MosaicBlocks.
@@ -941,6 +974,8 @@ def convert_to_mosaic_qwen(model: nn.Module, mq: MQConfig | None = None, keep_te
                 raise ValueError(f"layer {i}: the MLP has biases; the Mosaics block's FFN has none")
             assert ff.w1.weight.shape == mlp.gate_proj.weight.shape, (ff.w1.weight.shape, mlp.gate_proj.weight.shape)
             ff.w1.weight, ff.w3.weight, ff.w2.weight = mlp.gate_proj.weight, mlp.up_proj.weight, mlp.down_proj.weight
+            if kind == "linear_attention" and mq.linear_short == "gdn":
+                block.short_memory = GDNShort(copy.deepcopy(layer.linear_attn))
             # the new parts: memories and norms (never .to() the whole block: its FFN is shared)
             for name in ("short_memory", "long_memory", "cluster_memory", "attention_norm", "short_norm", "cluster_norm",
                          "ffn_norm"):

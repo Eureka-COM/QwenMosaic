@@ -35,7 +35,7 @@ from .mosaic_qwen import MosaicQwen
 
 def _gdn_layers(mq: MosaicQwen) -> list[int]:
     return [i for i, l in mq.layers.items()
-            if l.block_type == "linear_attention" and type(l.block.short_memory).__name__ == "DeltaNet"]
+            if l.block_type == "linear_attention" and type(l.block.short_memory).__name__ in ("DeltaNet", "GDNShort")]
 
 
 @torch.no_grad()
@@ -44,6 +44,8 @@ def inject(mq: MosaicQwen) -> dict:
     (the original layers kept by the conversion). Returns what was done per layer."""
     report = {}
     for i in _gdn_layers(mq):
+        if type(mq.layers[i].block.short_memory).__name__ == "GDNShort":
+            continue                     # T1: already the layer's own GDN
         gdn = mq.state.orig[i].linear_attn
         dn = mq.layers[i].block.short_memory
         Hk, Hv, dk, dv = gdn.num_k_heads, gdn.num_v_heads, gdn.head_k_dim, gdn.head_v_dim

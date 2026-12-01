@@ -666,3 +666,49 @@ def test_stage2_data_parallel_two_processes(tiny_dir, tmp_path):
     run = json.loads((out / "run.json").read_text())
     assert run["processes"] == 2 and run["tokens_per_step"] == 2 * 48 * 2
     assert json.loads((out / "result.json").read_text())["tokens"] == 3 * 2 * 48 * 2
+
+
+def test_t1_gdn_short_memory_reproduces_the_original(tiny_dir, tmp_path):
+    """T1: the GDN layers' short memory is a copy of the layer's own Gated DeltaNet. With their long
+    memories at zero output, a model whose GDN layers are all converted gives the original logits;
+    the delta round-trips; stage 1 runs with --linear-short gdn --init gdn."""
+    from mmllm.gdn_inject import short_error, zero_long_outputs
+    from mmllm.mosaic_qwen import MQConfig, convert_to_mosaic_qwen
+    from transformers import AutoModelForCausalLM
+    load = lambda: AutoModelForCausalLM.from_pretrained(tiny_dir / "model", dtype=torch.float32).eval()
+    ref = load()
+    rows = torch.randint(10, 300, (2, 24))
+    with torch.no_grad():
+        want = ref(input_ids=rows).logits
+    model = load()
+    gdn = [i for i, t in enumerate(model.config.layer_types) if t == "linear_attention"]
+    cfg = MQConfig(n_short_heads=2, n_long_heads=2, head_dim=16, window=8, skip=4, random_skip=0,
+                   replace="layers:" + ",".join(map(str, gdn)), layout="short_flat", long_key_feature="plain",
+                   linear_short="gdn")
+    mq = convert_to_mosaic_qwen(model, cfg)
+    assert all(type(mq.layers[i].block.short_memory).__name__ == "GDNShort" for i in gdn)
+    assert zero_long_outputs(mq, gdn) == len(gdn)
+    assert short_error(mq, model, rows, "cpu")["mean"] < 1e-8
+    with torch.no_grad():
+        got = model(input_ids=rows, use_cache=False).logits
+    assert torch.allclose(got, want, atol=1e-4), (got - want).abs().max()
+    # the copies are the student's own parameters, not the teacher's
+    sm = mq.layers[gdn[0]].block.short_memory.gdn
+    assert sm.in_proj_qkv.weight.data_ptr() != mq.state.orig[gdn[0]].linear_attn.in_proj_qkv.weight.data_ptr()
+    assert any(p is sm.in_proj_qkv.weight for p in mq.memory_parameters())
+    # save and load a delta
+    with torch.no_grad():
+        sm.in_proj_qkv.weight.add_(0.01)
+    mq.save_delta(tmp_path / "d")
+    m2 = convert_to_mosaic_qwen(load(), cfg)
+    m2.load_delta(str(tmp_path / "d"))
+    assert torch.equal(m2.layers[gdn[0]].block.short_memory.gdn.in_proj_qkv.weight, sm.in_proj_qkv.weight)
+
+    out = tmp_path / "s1"
+    _run("mq_stage1.py", "--model", tiny_dir / "model", "--data", tiny_dir / "docs.jsonl", "--seq-len", 48, "--bsz", 2,
+         "--eval-rows", 2, "--log-every", 1, "--device", "cpu", *CONV, "--replace", "all", "--layout", "short_flat",
+         "--long-key-feature", "plain", "--linear-short", "gdn", "--init", "gdn", "--no-train-norms",
+         "--steps", 3, "--eval-every", 100, "--out", out)
+    init = [e for e in _events(out) if e["event"] == "init"][0]
+    assert init["long_zeroed"] == 6 and init["short_error"]["mean"] < 1e-6
+    assert json.loads((out / "delta" / "mq_config.json").read_text())["mq_config"]["linear_short"] == "gdn"
