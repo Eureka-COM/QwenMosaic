@@ -16,6 +16,12 @@
 # Needs HF_TOKEN (write) in the environment.
 set -uo pipefail
 [ -f /venv/main/bin/activate ] && . /venv/main/bin/activate
+# an SSH session does not carry the instance's environment (HF_TOKEN, CONTAINER_ID, CONTAINER_API_KEY): take it from PID 1
+if [ -z "${HF_TOKEN:-}" ] && [ -r /proc/1/environ ]; then
+  while IFS= read -r -d '' kv; do
+    case "$kv" in HF_TOKEN=*|CONTAINER_ID=*|CONTAINER_API_KEY=*) export "$kv" ;; esac
+  done < /proc/1/environ
+fi
 W=${W:-/workspace/p0}
 REPO=${REPO:-https://github.com/Eureka-COM/QwenMosaic.git}
 BRANCH=${BRANCH:-impl/full-conversion}
