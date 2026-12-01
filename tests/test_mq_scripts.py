@@ -605,3 +605,64 @@ def test_full_conversion_study_options(tiny_dir, tmp_path):
     assert out["trained"] == ["docs"] and out["untrained"] == ["topics"]
     a = out["runs"]["A"]
     assert a["verdict"] in ("worked", "no effect", "worse", "between") and len(a["ci95"]) == 2
+
+
+def test_mplus_gdn_injected_into_a_deltanet_short_memory(tiny_dir, tmp_path):
+    """M+: the GDN layers' short memory is upstream's DeltaNet started from the GDN's weights; it
+    starts nearer the original mixer than a random DeltaNet, the gain fit helps, stage 1 runs."""
+    from mmllm.gdn_inject import inject, short_error, zero_long_outputs
+    from mmllm.mosaic_qwen import MQConfig, convert_to_mosaic_qwen
+    from transformers import AutoModelForCausalLM
+    model = AutoModelForCausalLM.from_pretrained(tiny_dir / "model", dtype=torch.float32).eval()
+    cfg = MQConfig(n_short_heads=2, n_long_heads=2, head_dim=16, window=8, skip=4, random_skip=0, replace="all",
+                   layout="short_flat", long_key_feature="plain", linear_short="deltanet")
+    mq = convert_to_mosaic_qwen(model, cfg)
+    gdn = [i for i, l in mq.layers.items() if l.block_type == "linear_attention"]
+    assert all(type(mq.layers[i].block.short_memory).__name__ == "DeltaNet" for i in gdn)
+    assert all(type(mq.layers[i].block.short_memory).__name__ == "MosaicsMemory" for i in mq.layers if i not in gdn)
+    rows = torch.randint(10, 300, (2, 24))
+    rand = short_error(mq, model, rows, "cpu")["mean"]
+    rep = inject(mq)
+    assert sorted(rep) == gdn and zero_long_outputs(mq, gdn) == len(gdn)
+    res = short_error(mq, model, rows, "cpu", fit=True)
+    assert res["mean"] < rand                                    # nearer the original than random weights
+    assert all(res["after_fit"][i] <= res["before"][i] + 1e-6 for i in gdn)   # the gain never makes it worse
+    # the block's memories add exactly the short memory's output at first (the long memory is zero)
+    blk = mq.layers[gdn[0]].block
+    x = torch.randn(1, 24, model.config.hidden_size)
+    st = mq.state
+    pos = st.positions(1, 24, x.device)
+    short, _ = blk.short_memory(blk.short_norm(x), None, pos, None)
+    assert torch.allclose(mq.layers[gdn[0]].memory_residual(x), short, atol=1e-5)
+
+    out = tmp_path / "s1"
+    _run("mq_stage1.py", "--model", tiny_dir / "model", "--data", tiny_dir / "docs.jsonl", "--seq-len", 48, "--bsz", 2,
+         "--eval-rows", 2, "--log-every", 1, "--device", "cpu", *CONV, "--replace", "all", "--layout", "short_flat",
+         "--long-key-feature", "plain", "--linear-short", "deltanet", "--init", "gdn", "--no-train-norms",
+         "--steps", 3, "--eval-every", 100, "--out", out)
+    ev = _events(out)
+    init = [e for e in ev if e["event"] == "init"][0]
+    assert init["long_zeroed"] == len(gdn) and "after_fit" in init["short_error"]
+    assert json.loads((out / "delta" / "mq_config.json").read_text())["mq_config"]["linear_short"] == "deltanet"
+
+
+def test_stage2_data_parallel_two_processes(tiny_dir, tmp_path):
+    """torchrun with two processes on the CPU: each reads its own rows, the gradients are averaged,
+    one process writes; the step counts the tokens of both."""
+    import shutil
+    s1 = tmp_path / "s1"
+    _run("mq_stage1.py", "--model", tiny_dir / "model", "--data", tiny_dir / "docs.jsonl", "--seq-len", 48, "--bsz", 2,
+         "--eval-rows", 2, "--device", "cpu", *CONV, "--steps", 2, "--eval-every", 100, "--out", s1)
+    out = tmp_path / "ddp"
+    torchrun = shutil.which("torchrun") or "torchrun"
+    r = subprocess.run([sys.executable, "-m", "torch.distributed.run", "--nproc_per_node", "2", "--master_port", "29561",
+                        str(ROOT / "scripts" / "mq_stage2.py"), "--model", str(tiny_dir / "model"), "--data",
+                        str(tiny_dir / "docs.jsonl"), "--seq-len", "48", "--bsz", "2", "--eval-rows", "2", "--device", "cpu",
+                        "--delta-in", str(s1 / "delta"), "--steps", "3", "--eval-every", "2", "--positions", "16",
+                        "--lora-r", "2", "--log-every", "1", "--out", str(out)], capture_output=True, text=True)
+    assert r.returncode == 0, r.stdout[-2000:] + r.stderr[-3000:]
+    ev = _events(out)
+    assert ev[-1]["event"] == "done"
+    run = json.loads((out / "run.json").read_text())
+    assert run["processes"] == 2 and run["tokens_per_step"] == 2 * 48 * 2
+    assert json.loads((out / "result.json").read_text())["tokens"] == 3 * 2 * 48 * 2

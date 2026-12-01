@@ -89,6 +89,11 @@ class MQConfig:
     n_cluster_heads: int = 0
     cluster_key_feature: str = "leaky_average"
     eos_token_id: int | None = None
+    # Memory Mosaics+ with a DeltaNet short memory in the layers that were Gated DeltaNet ("M+"):
+    #   linear_short = "deltanet": those layers' short memory is upstream's DeltaNet (window 0),
+    #   linear_short_heads of them (None = the GDN's value heads); "mosaics": as every other layer.
+    linear_short: str = "mosaics"
+    linear_short_heads: int | None = None
     init_seed: int = 42
     base_model: str = ""
     upstream_commit: str = ""
@@ -108,8 +113,10 @@ class MQConfig:
         return cls(**base)
 
 
-def official_config(text_cfg, mq: MQConfig, max_seq_len: int = 4096) -> MosaicsConfig:
-    """The upstream MosaicsConfig of one converted layer of a Qwen text model."""
+def official_config(text_cfg, mq: MQConfig, max_seq_len: int = 4096, kind: str = "full_attention") -> MosaicsConfig:
+    """The upstream MosaicsConfig of one converted layer of a Qwen text model (`kind`: what the layer was)."""
+    delta_short = kind == "linear_attention" and mq.linear_short == "deltanet"
+    assert mq.linear_short in ("mosaics", "deltanet"), mq.linear_short
     dim, inter = text_cfg.hidden_size, text_cfg.intermediate_size
     base = int(2 * 4 * dim / 3)                       # upstream FeedForward: int(2 * ffn_exp * dim / 3)
     mult = (inter + 0.5) / base                       # so that int(mult * base) == inter (multiple_of = 1)
@@ -117,13 +124,15 @@ def official_config(text_cfg, mq: MQConfig, max_seq_len: int = 4096) -> MosaicsC
         dim=dim, n_layers=text_cfg.num_hidden_layers, head_dim=mq.head_dim, max_seq_len=max_seq_len,
         vocab_size=text_cfg.vocab_size, ffn_dim_multiplier=mult, ffn_exp=4, multiple_of=1,
         norm_eps=text_cfg.rms_norm_eps, attn_bias_type=mq.attn_bias_type, memory_gate=mq.memory_gate, layout=mq.layout,
-        short_memory_type="mosaics", long_memory_type="mosaics", cluster_memory_type="mosaics",
-        n_short_heads=mq.n_short_heads, n_long_heads=mq.n_long_heads, n_cluster_heads=mq.n_cluster_heads,
-        short_key_feature=mq.short_key_feature if mq.n_short_heads else None,
+        short_memory_type="deltanet" if delta_short else "mosaics", long_memory_type="mosaics", cluster_memory_type="mosaics",
+        n_short_heads=(mq.linear_short_heads or text_cfg.linear_num_value_heads) if delta_short else mq.n_short_heads,
+        n_long_heads=mq.n_long_heads, n_cluster_heads=mq.n_cluster_heads,
+        short_key_feature=mq.short_key_feature if (mq.n_short_heads and not delta_short) else None,
         long_key_feature=mq.long_key_feature if mq.n_long_heads else None,
         cluster_key_feature=mq.cluster_key_feature if mq.n_cluster_heads else None,
         recurrence_chunk_size=mq.recurrence_chunk_size, recurrence_padding=mq.recurrence_padding,
-        short_mem_window_size=mq.window, long_mem_skip_size=mq.skip, random_long_mem_skip_size=mq.random_skip,
+        short_mem_window_size=0 if delta_short else mq.window, long_mem_skip_size=mq.skip,
+        random_long_mem_skip_size=mq.random_skip,
     )
     assert int(cfg.ffn_dim_multiplier * base) == inter
     return cfg
@@ -373,6 +382,8 @@ class MosaicQwenLayer(GradientCheckpointingLayer):
 
     def _forward_cached(self, x, pkv):
         st, blk, i = self._st, self.block, self.layer_idx
+        if type(blk.short_memory).__name__ == "DeltaNet":
+            raise NotImplementedError("generation with a DeltaNet short memory (M+) is not supported yet: use use_cache=False")
         B, T, _ = x.shape
         store = pkv.__dict__.setdefault("_mq", {"layers": {}})
         entry = store["layers"].get(i)
@@ -772,7 +783,15 @@ class MosaicQwen:
         with torch.no_grad():
             for k, v in sd.items():
                 if k in params:
-                    params[k].copy_(v.to(params[k].dtype))
+                    p = params[k]
+                    if p.shape != v.shape and k.endswith(("lora_A", "lora_B")) and p.dim() == 2:
+                        # a delta trained with a lower LoRA rank (and the same alpha / r = scale): its factors
+                        # fill the first ranks, the rest of A stays as initialised and of B zero -> same function
+                        if k.endswith("lora_A") and v.shape[1] == p.shape[1] and v.shape[0] <= p.shape[0]:
+                            p[: v.shape[0]].copy_(v.to(p.dtype)); continue
+                        if k.endswith("lora_B") and v.shape[0] == p.shape[0] and v.shape[1] <= p.shape[1]:
+                            p.zero_(); p[:, : v.shape[1]].copy_(v.to(p.dtype)); continue
+                    p.copy_(v.to(p.dtype))
         self.base_changed = self.base_changed or bool(self._base_keys(sd))
         return meta
 
@@ -876,7 +895,8 @@ def convert_to_mosaic_qwen(model: nn.Module, mq: MQConfig | None = None, keep_te
     tcfg = text.config
     kinds = layer_types(tcfg)
     wanted = replaced_layers(mq.replace, kinds)
-    ocfg = official_config(tcfg, mq, max_seq_len=max_seq_len)
+    ocfgs = {k: official_config(tcfg, mq, max_seq_len=max_seq_len, kind=k) for k in set(kinds)}
+    ocfg = ocfgs[kinds[0]]
     state = MQState(mq)
     device = next(model.parameters()).device
     official.prepare_device(device)
@@ -888,8 +908,9 @@ def convert_to_mosaic_qwen(model: nn.Module, mq: MQConfig | None = None, keep_te
             kind = kinds[i]
             if i not in wanted:
                 continue
-            block = MosaicBlock(ocfg, layer_id=i)
-            block.init_weights(None, factor=official.layer_init_factor(ocfg.init_method, i, ocfg.n_layers, ocfg.dim))
+            lcfg = ocfgs[kind]
+            block = MosaicBlock(lcfg, layer_id=i)
+            block.init_weights(None, factor=official.layer_init_factor(lcfg.init_method, i, lcfg.n_layers, lcfg.dim))
             # persistent memory = the layer's own MLP (the same Parameters, no copy)
             ff, mlp = block.feed_forward, layer.mlp
             # upstream FeedForward is w2(silu(w1 x) * w3 x) without biases: the layer's MLP must be that

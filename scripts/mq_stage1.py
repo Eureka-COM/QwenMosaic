@@ -50,6 +50,9 @@ def add_conversion_args(ap: argparse.ArgumentParser) -> None:
     ap.add_argument("--long-key-feature", default=None, choices=["leaky_average", "plain"],
                     help="the long memory's key (default: upstream MMv2's)")
     ap.add_argument("--init-seed", type=int, default=42)
+    ap.add_argument("--linear-short", default="mosaics", choices=["mosaics", "deltanet"],
+                    help="deltanet: the short memory of the layers that were Gated DeltaNet is upstream's DeltaNet (M+)")
+    ap.add_argument("--linear-short-heads", type=int, default=None)
     # rows of several documents (plan section 10, step 2)
     ap.add_argument("--bias", default="causal", choices=["causal", "doc_causal"],
                     help="doc_causal: short and long memories read the current document only")
@@ -78,12 +81,12 @@ def add_schedule_args(ap: argparse.ArgumentParser) -> None:
     ap.add_argument("--evalset-final-rows", type=int, default=0, help="rows per kind in the last evaluation (0 = all)")
 
 
-def row_packer(args, tok, sources, max_doc=None):
+def row_packer(args, tok, sources, max_doc=None, seed=None):
     kw = ({"cluster_size": args.cluster_size, "holdout_frac": args.holdout_frac, "cache_dir": args.cluster_cache}
           if args.rows == "cluster" else {})
     if args.rows != "cluster":
         kw["holdout"] = args.holdout_docs
-    return make_packer(args.rows, tok, sources, args.seq_len, seed=args.seed, max_doc=max_doc, **kw)
+    return make_packer(args.rows, tok, sources, args.seq_len, seed=args.seed if seed is None else seed, max_doc=max_doc, **kw)
 
 
 def conversion_config(args, tok=None) -> MQConfig:
@@ -99,6 +102,7 @@ def conversion_config(args, tok=None) -> MQConfig:
         n_short_heads=args.short_heads, n_long_heads=args.long_heads, head_dim=args.head_dim, window=args.window,
         skip=args.skip, random_skip=args.random_skip, layout=args.layout, replace=args.replace,
         init_seed=args.init_seed, base_model=args.model,
+        linear_short=getattr(args, "linear_short", "mosaics"), linear_short_heads=getattr(args, "linear_short_heads", None),
         **({"long_key_feature": args.long_key_feature} if getattr(args, "long_key_feature", None) else {}), **docs)
 
 
@@ -135,7 +139,7 @@ def main() -> None:
     ap.add_argument("--docs", type=int, default=200_000, help="documents read per source")
     ap.add_argument("--init-gain", action="store_true", help="with --init teacher-*: fit one output gain per layer by "
                     "least squares on real inputs (the error before training is then at most 1)")
-    ap.add_argument("--init", default="upstream", choices=["upstream", "teacher-ov", "teacher-ovk"],
+    ap.add_argument("--init", default="upstream", choices=["upstream", "teacher-ov", "teacher-ovk", "gdn"],
                     help="where the memories start: upstream's random values, or the original mixer's weights "
                          "(values and output; with -ovk the keys too). See mmllm/teacher_init.py")
     ap.add_argument("--unit", default="layer", choices=["layer", "block"],
@@ -189,7 +193,16 @@ def main() -> None:
     teacher = Teacher(mq)
     evalset, evalset_meta = load_evalset(args.evalset) if args.evalset else (None, None)
     init_report = None
-    if args.init != "upstream" and not args.resume:
+    if args.init == "gdn" and not args.resume:
+        # M+: the GDN layers' DeltaNet short memories start as the original GDN (mmllm/gdn_inject.py),
+        # their long memories at zero output; one output gain per layer fitted on held-out rows
+        from mmllm.gdn_inject import inject, short_error, zero_long_outputs
+        init_report = {"inject": inject(mq)}
+        gdn = list(init_report["inject"])
+        init_report["long_zeroed"] = zero_long_outputs(mq, gdn)
+        init_report["short_error"] = short_error(mq, model, packer.eval_rows(4, seed=4242), device, fit=True)
+        prog.log("init", 0, **{k: v for k, v in init_report.items() if k != "inject"})
+    elif args.init != "upstream" and not args.resume:
         from mmllm.teacher_init import calibrate_value_scale, teacher_init
         init_report = teacher_init(mq, args.init.split("-")[1])
         init_report["value_scale"] = calibrate_value_scale(mq, model, packer.eval_rows(4, seed=4242), device)

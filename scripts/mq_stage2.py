@@ -42,6 +42,7 @@ from mmllm.mq_data import load_source  # noqa: E402
 from mmllm.mq_train import (Budget, Progress, Teacher, evaluate, evaluate_set, evalset_summary, gpu_stats,  # noqa: E402
                             hidden_states, load_base, load_evalset, lr_at, pick_device, pick_dtype, resume_point,
                             save_optimizer, vocab_loss_backward, write_json)
+from mmllm.dist import Dist, NullProgress  # noqa: E402
 from mmllm.store import open_store  # noqa: E402
 from mq_stage1 import add_conversion_args, add_row_args, add_schedule_args, conversion_config, row_packer  # noqa: E402
 
@@ -122,13 +123,15 @@ def main() -> None:
     if args.progressive and (args.train == "all" or args.hidden_weight > 0):
         ap.error("--progressive works with --train mem / mem+lora and without --hidden-weight")
 
-    device = pick_device(args.device)
+    dd = Dist(args.device)                          # torchrun: one process per GPU, each on its own rows
+    device = dd.device(pick_device(args.device))
     dtype = pick_dtype(args.dtype, device)
     if args.train == "all" and args.dtype == "auto":
         dtype = torch.float32                       # trained weights are kept in fp32 (bf16 forward via autocast)
-    torch.manual_seed(args.seed)
+    torch.manual_seed(args.seed)                    # the same on every process: LoRA starts identical
     out = Path(args.out)
-    prog = Progress(out, resume=bool(args.resume) and Path(args.resume).resolve() == out.resolve())
+    prog = (Progress(out, resume=bool(args.resume) and Path(args.resume).resolve() == out.resolve()) if dd.main
+            else NullProgress())
     budget = Budget(args.max_minutes)
 
     model, tok = load_base(args.model, dtype, device)
@@ -164,15 +167,16 @@ def main() -> None:
         groups.append({"params": slow, "lr": args.lr_base, "base_lr": args.lr_base})
     opt = torch.optim.AdamW(groups, betas=(0.9, 0.95), weight_decay=0.0)
     trainable = fast + slow
+    dd.broadcast_params(trainable)
     teacher = Teacher(mq, separate=separate)
     if args.grad_checkpoint:
         model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
 
     sources = [load_source(s, args.docs) for s in args.data]
-    packer = row_packer(args, tok, sources, max_doc=args.max_doc)
+    packer = row_packer(args, tok, sources, max_doc=args.max_doc, seed=args.seed + 1000 * dd.rank)
     eval_rows = packer.eval_rows(args.eval_rows)
     evalset, evalset_meta = load_evalset(args.evalset) if args.evalset else (None, None)
-    tokens_per_step = args.bsz * args.seq_len * args.accum
+    tokens_per_step = args.bsz * args.seq_len * args.accum * dd.world
     total_steps = int(args.tokens // tokens_per_step) if args.tokens else args.steps
 
     step, tokens, resumed_step = 0, 0, None
@@ -189,12 +193,16 @@ def main() -> None:
             "attention_parameters_in_student": len(mq.attention_parameters()),
             "data": packer.describe(), "total_steps": total_steps, "tokens_per_step": tokens_per_step,
             "lr_schedule": args.lr_schedule, "lr_mem": args.lr_mem, "evalset": args.evalset}
-    write_json(out / "run.json", info)
+    info["processes"] = dd.world
+    if dd.main:
+        write_json(out / "run.json", info)
     prog.log("start", step, layers=mq.cfg.layers, trainable=info["trainable"], total_steps=total_steps,
              backends=info["backends"], delta_in=src, train=args.train,
              resumed_from=str(resume_dir) if resume_dir is not None else None, store=store.describe() if store else None)
 
     def save(tag: str) -> None:
+        if not dd.main:
+            return
         mq.save_delta(out / "delta", dtype=torch.bfloat16 if args.save_dtype == "bf16" else None,
                       shard_mb=args.shard_mb, extra={"stage": 2, "step": step, "tokens": tokens, "tag": tag,
                                                      "train": args.train, "seq_len": args.seq_len})
@@ -204,6 +212,9 @@ def main() -> None:
             store.push(out / "delta")
 
     def run_eval(final: bool = False) -> dict:
+        if not dd.main:                          # the first process evaluates; the others wait for it
+            dd.barrier()
+            return {}
         m = evaluate(mq, teacher, eval_rows, device, layer_mse=separate is None)
         prog.log("eval", step, tokens=tokens, **m, **gpu_stats(detail=True))
         if evalset is not None:
@@ -212,6 +223,7 @@ def main() -> None:
             summ = evalset_summary(es, evalset_meta.get("trained"))
             prog.log("evalset", step, tokens=tokens, final=final, **summ, **({"by_kind": es} if final else {}))
             m["evalset"] = {"summary": summ, **({"by_kind": es} if final else {})}
+        dd.barrier()
         return m
 
     amp = torch.autocast("cuda", dtype=torch.bfloat16) if device.type == "cuda" else torch.autocast("cpu", enabled=False)
@@ -224,11 +236,11 @@ def main() -> None:
     stopped = "done"
     agg = {"kl": 0.0, "ce": 0.0, "hid": 0.0, "cos": 0.0, "masked": 0.0, "n": 0}
     P = min(args.positions, args.seq_len - 1)
-    gen = torch.Generator(device="cpu").manual_seed(args.seed + 17)
+    gen = torch.Generator(device="cpu").manual_seed(args.seed + 17 + 1000 * dd.rank)
     gen_prog = torch.Generator(device="cpu").manual_seed(args.seed + 29)
     kept_sum = 0
     while step < total_steps:
-        if budget.exhausted():
+        if dd.any(dd.main and budget.exhausted(), device):
             stopped = "budget"
             break
         ease = min(1.0, (step - resumed_step + 1) / 20) if resumed_step is not None else 1.0
@@ -294,7 +306,7 @@ def main() -> None:
                                          chunk=args.loss_chunk, amp=amp,
                                          extra=extra)
             hid = float(hid) if hid is not None else 0.0
-            if not math.isfinite(kl) or not math.isfinite(ce) or not math.isfinite(hid):
+            if dd.any(not math.isfinite(kl) or not math.isfinite(ce) or not math.isfinite(hid), device):
                 prog.log("nonfinite", step, kl=kl, ce=ce)
                 raise SystemExit("non-finite loss: stopping")
             agg["kl"] += kl; agg["ce"] += ce; agg["hid"] += hid; agg["n"] += 1
@@ -302,6 +314,7 @@ def main() -> None:
             # accumulated gradients already do)
             del h_s, hs_sel, ht_sel, outs_s, outs_t
             mq.keep_original(())
+        dd.average_grads(trainable)
         if args.clip > 0:
             torch.nn.utils.clip_grad_norm_(trainable, args.clip)
         opt.step()
@@ -322,17 +335,21 @@ def main() -> None:
             t_log, tok_log = now, tokens
         if step % args.eval_every == 0 and step < total_steps:
             last_eval = run_eval()
-        if (time.time() - last_save) / 60 >= args.save_every_min:
+        if dd.any(dd.main and (time.time() - last_save) / 60 >= args.save_every_min, device):
             save("periodic"); last_save = time.time()
             prog.log("saved", step, tokens=tokens)
 
     mq.fixed_skip()
     last_eval = run_eval(final=True)
     save(stopped)
+    if not dd.main:
+        dd.close()
+        return
     write_json(out / "result.json", {"stage": 2, "status": stopped, "step": step, "total_steps": total_steps,
                                      "tokens": tokens, "eval": last_eval, "minutes": round(budget.minutes(), 1),
                                      "train": args.train, "backends": official.backends(device)})
     prog.log("done" if stopped == "done" else "stopped", step, tokens=tokens, status=stopped)
+    dd.close()
 
 
 if __name__ == "__main__":
