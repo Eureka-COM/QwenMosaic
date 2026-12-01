@@ -45,6 +45,7 @@ import copy
 import json
 import math
 import random
+import sys
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
@@ -102,6 +103,10 @@ class MQConfig:
     #   gdn_shared = True (with linear_short "gdn"): the short memory runs the original layer's own GDN module
     #   (no copy, never trained, not saved in deltas): for large models, where a copy of every GDN costs memory.
     gdn_shared: bool = False
+    #   gdn_horizon = H > 0 (with linear_short "gdn"): the GDN short memory forgets faster. Its per-token log decay g
+    #   is capped at ln(0.01)/H, so what it wrote H tokens ago is down to at most 1% (before the delta rule's own
+    #   overwrites). Beyond that the layer has to read from its Mosaics long memory. 0 = the teacher's GDN as is.
+    gdn_horizon: int = 0
     init_seed: int = 42
     base_model: str = ""
     upstream_commit: str = ""
@@ -919,6 +924,37 @@ def _short_sink_mask(T: int, window: int, sinks: int, device):
     return official.FlexAttentionBias(bm, bias_type="causal", window_size=window)
 
 
+@contextlib.contextmanager
+def _gdn_decay_cap(gdn: nn.Module, horizon: int):
+    """While active, the GDN module's chunked delta-rule kernel sees g = min(g, ln(0.01)/horizon). The kernel is
+    looked up as a global of the module's own file at call time, so it is swapped there and put back after."""
+    if horizon <= 0:
+        yield
+        return
+    mod = sys.modules[type(gdn).__module__]
+    names = [n for n in ("torch_chunk_gated_delta_rule", "chunk_gated_delta_rule") if callable(getattr(mod, n, None))]
+    if not names:
+        raise RuntimeError(f"gdn_horizon: no chunked delta-rule kernel found in {mod.__name__}")
+    cap = math.log(0.01) / horizon
+    saved = {n: getattr(mod, n) for n in names}
+
+    def wrap(fn):
+        def capped(*a, **kw):
+            if kw.get("g") is not None:
+                kw["g"] = kw["g"].clamp(max=cap)
+            else:
+                raise RuntimeError("gdn_horizon: the kernel was not called with g=...")
+            return fn(*a, **kw)
+        return capped
+    try:
+        for n, fn in saved.items():
+            setattr(mod, n, wrap(fn))
+        yield
+    finally:
+        for n, fn in saved.items():
+            setattr(mod, n, fn)
+
+
 class GDNShort(nn.Module):
     """T1 short memory: a copy of the layer's own Qwen3.5 Gated DeltaNet behind the upstream memory
     interface forward(x, mask, pos, cache) -> (out, cache). It reads the whole row as the original
@@ -927,9 +963,10 @@ class GDNShort(nn.Module):
     shared=True: it holds the original module itself, outside the module tree (no parameters of its
     own, nothing saved), and runs it in the model's dtype as the original layer does."""
 
-    def __init__(self, gdn: nn.Module, shared: bool = False):
+    def __init__(self, gdn: nn.Module, shared: bool = False, horizon: int = 0):
         super().__init__()
         self.shared = shared
+        self.horizon = int(horizon)
         if shared:
             object.__setattr__(self, "_gdn", gdn)
             for p in gdn.parameters():
@@ -952,13 +989,14 @@ class GDNShort(nn.Module):
             raise NotImplementedError("generation with a GDN short memory (T1) is not supported yet: use use_cache=False")
         g = self.module
         dt = next(g.parameters()).dtype
-        if self.shared:
-            out = g(x.to(dt))
-        elif x.is_cuda:
-            with torch.autocast("cuda", enabled=False):
+        with _gdn_decay_cap(g, self.horizon):
+            if self.shared:
                 out = g(x.to(dt))
-        else:
-            out = g(x.to(dt))
+            elif x.is_cuda:
+                with torch.autocast("cuda", enabled=False):
+                    out = g(x.to(dt))
+            else:
+                out = g(x.to(dt))
         if isinstance(out, tuple):
             out = out[0]
         return out.to(x.dtype), cache
@@ -1007,8 +1045,8 @@ def convert_to_mosaic_qwen(model: nn.Module, mq: MQConfig | None = None, keep_te
             assert ff.w1.weight.shape == mlp.gate_proj.weight.shape, (ff.w1.weight.shape, mlp.gate_proj.weight.shape)
             ff.w1.weight, ff.w3.weight, ff.w2.weight = mlp.gate_proj.weight, mlp.up_proj.weight, mlp.down_proj.weight
             if kind == "linear_attention" and mq.linear_short == "gdn":
-                block.short_memory = (GDNShort(layer.linear_attn, shared=True) if mq.gdn_shared
-                                      else GDNShort(copy.deepcopy(layer.linear_attn)))
+                block.short_memory = (GDNShort(layer.linear_attn, shared=True, horizon=mq.gdn_horizon) if mq.gdn_shared
+                                      else GDNShort(copy.deepcopy(layer.linear_attn), horizon=mq.gdn_horizon))
             # the new parts: memories and norms (never .to() the whole block: its FFN is shared)
             for name in ("short_memory", "long_memory", "cluster_memory", "attention_norm", "short_norm", "cluster_norm",
                          "ffn_norm"):

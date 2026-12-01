@@ -56,6 +56,9 @@ def add_conversion_args(ap: argparse.ArgumentParser) -> None:
     ap.add_argument("--linear-short-heads", type=int, default=None)
     ap.add_argument("--gdn-shared", action="store_true",
                     help="with --linear-short gdn: run the original GDN modules in place (no copies, never trained; large models)")
+    ap.add_argument("--gdn-horizon", type=int, default=0,
+                    help="with --linear-short gdn: cap the GDN's decay so it keeps at most 1%% of what it wrote H tokens "
+                         "ago; the rest has to come from the layer's Mosaics long memory (0 = the teacher's GDN)")
     ap.add_argument("--short-sinks", type=int, default=0,
                     help="the short memory also reads the first N tokens of the row (attention sinks)")
     ap.add_argument("--freeze-gdn-short", action="store_true",
@@ -111,6 +114,7 @@ def conversion_config(args, tok=None) -> MQConfig:
         init_seed=args.init_seed, base_model=args.model,
         linear_short=getattr(args, "linear_short", "mosaics"), linear_short_heads=getattr(args, "linear_short_heads", None),
         short_sinks=getattr(args, "short_sinks", 0), gdn_shared=getattr(args, "gdn_shared", False),
+        gdn_horizon=getattr(args, "gdn_horizon", 0),
         **({"long_key_feature": args.long_key_feature} if getattr(args, "long_key_feature", None) else {}), **docs)
 
 

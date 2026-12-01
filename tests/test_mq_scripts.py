@@ -825,3 +825,54 @@ def test_t1_gdn_shared_no_copy(tiny_dir, tmp_path):
     assert not [k for k in keys if "linear_attn" in k or ".gdn." in k]
     m2 = convert_to_mosaic_qwen(load(), cfg)
     m2.load_delta(str(tmp_path / "d"))
+
+
+def test_t1_gdn_horizon_caps_the_decay(tiny_dir, tmp_path):
+    """gdn_horizon: the GDN short memory runs with g capped at ln(0.01)/H (checked against the original model with
+    its kernel patched by hand); a horizon far beyond the row changes nothing; the setting survives the delta."""
+    import math, sys
+    from mmllm.gdn_inject import zero_long_outputs
+    from mmllm.mosaic_qwen import MQConfig, convert_to_mosaic_qwen
+    from transformers import AutoModelForCausalLM
+    load = lambda: AutoModelForCausalLM.from_pretrained(tiny_dir / "model", dtype=torch.float32).eval()
+    rows = torch.randint(10, 300, (2, 24))
+    base = load()
+    gdn = [i for i, t in enumerate(base.config.layer_types) if t == "linear_attention"]
+    mod = sys.modules[type(base.model.layers[gdn[0]].linear_attn).__module__]
+    H = 3
+    orig = mod.torch_chunk_gated_delta_rule
+    calls = []
+    def capped(*a, **kw):
+        calls.append(1)
+        kw["g"] = kw["g"].clamp(max=math.log(0.01) / H)
+        return orig(*a, **kw)
+    with torch.no_grad():
+        plain = base(input_ids=rows).logits
+        mod.torch_chunk_gated_delta_rule = capped
+        try:
+            want = base(input_ids=rows).logits
+        finally:
+            mod.torch_chunk_gated_delta_rule = orig
+    assert calls and not torch.allclose(want, plain, atol=1e-3)
+
+    def student(h, shared):
+        cfg = MQConfig(n_short_heads=2, n_long_heads=2, head_dim=16, window=8, skip=4, random_skip=0,
+                       replace="layers:" + ",".join(map(str, gdn)), layout="short_flat", long_key_feature="plain",
+                       linear_short="gdn", gdn_shared=shared, gdn_horizon=h)
+        m = load()
+        mq = convert_to_mosaic_qwen(m, cfg)
+        zero_long_outputs(mq, gdn)
+        return m, mq
+    for shared in (False, True):
+        m, mq = student(H, shared)
+        with torch.no_grad():
+            got = m(input_ids=rows, use_cache=False).logits
+        assert torch.allclose(got, want, atol=1e-4), shared
+        assert mod.torch_chunk_gated_delta_rule is orig        # put back after each call
+    m, mq = student(10**9, False)
+    with torch.no_grad():
+        assert torch.allclose(m(input_ids=rows, use_cache=False).logits, plain, atol=1e-4)
+    m, mq = student(H, False)
+    mq.save_delta(tmp_path / "d")
+    meta = json.loads((tmp_path / "d" / "mq_config.json").read_text())
+    assert json.dumps(meta).count('"gdn_horizon": 3') == 1
