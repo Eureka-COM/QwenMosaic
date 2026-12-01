@@ -132,24 +132,25 @@ one() {   # gpu name layer extra...: stage 1 + stage 2 of one layer
 }
 
 job 0 warmup mq_stage1.py "${S1[@]}" --replace all --steps 10 --eval-every 1000000
-( one 0 T1f-gdn13 13 --freeze-gdn-short; one 0 T1f-gdn1 1 --freeze-gdn-short ) &
-( one 1 T1t-gdn13 13; one 1 T1t-gdn1 1 ) &
+( one 0 T1f-gdn13 13 --freeze-gdn-short; one 0 T1f-gdn1 1 --freeze-gdn-short ) & PIDS=($!)
+( one 1 T1t-gdn13 13; one 1 T1t-gdn1 1 ) & PIDS+=($!)
 ( job 2 T1-all-s1 mq_stage1.py "${S1[@]}" "${SHAPE[@]}" --linear-short gdn --init gdn --freeze-gdn-short --replace all \
-      --unit block --lora-r 32 --lr-schedule constant --tokens 10e6 --eval-every 1000000 --max-minutes 30 ) &
+      --unit block --lora-r 32 --lr-schedule constant --tokens 10e6 --eval-every 1000000 --max-minutes 30 ) & PIDS+=($!)
 ( job 3 C-all-s1 mq_stage1.py "${S1[@]}" "${SHAPE[@]}" --replace all \
-      --unit block --lora-r 32 --lr-schedule constant --tokens 10e6 --eval-every 1000000 --max-minutes 30 ) &
-wait
+      --unit block --lora-r 32 --lr-schedule constant --tokens 10e6 --eval-every 1000000 --max-minutes 30 ) & PIDS+=($!)
+wait "${PIDS[@]}"      # not a bare wait: that would also wait for the uploader, which never ends
 log "phase A done"
 job 0,1,2,3 T1-all-s2 mq_stage2.py "${S2[@]}" "${STUDY[@]}" --delta-in "$R/T1-all-s1/delta" --freeze-gdn-short \
     --tokens 25e6 --eval-every 381
 job 0,1,2,3 C-all-s2 mq_stage2.py "${S2[@]}" "${STUDY[@]}" --delta-in "$R/C-all-s1/delta" --tokens 25e6 --eval-every 381
+APIDS=()
 for run in T1-all-s2 C-all-s2; do
   [ -f "$R/$run/delta/mq_config.json" ] || continue
   gpu=$([ $run = T1-all-s2 ] && echo 0 || echo 1)
   ( CUDA_VISIBLE_DEVICES=$gpu python scripts/mq_ablate_long.py --model "$M" --delta "$R/$run/delta" --evalset "$ES" \
-      --rows 16 > "$R/$run/ablate_long.json" 2> "$R/$run/ablate_long.log"; log "ablate $run exit $?" ) &
+      --rows 16 > "$R/$run/ablate_long.json" 2> "$R/$run/ablate_long.log"; log "ablate $run exit $?" ) & APIDS+=($!)
 done
-wait
+wait "${APIDS[@]}"
 log "all runs finished"
 touch "$R/ALL_DONE"
 wait
