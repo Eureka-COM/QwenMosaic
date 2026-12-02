@@ -65,6 +65,9 @@ def main():
     ap.add_argument("--out", required=True)
     ap.add_argument("--no-teacher", action="store_true")
     ap.add_argument("--zero-long", default="", help="comma list of extra conditions: gdn, attn, all (long memories set to 0)")
+    ap.add_argument("--keep-original", default="",
+                    help="comma list of extra conditions: gdn, attn, all -- those layers run as the original Qwen layers "
+                         "(original mixer; the MLP is the shared one, LoRA included): which replaced layers break it?")
     args = ap.parse_args()
     import pyarrow.parquet as pq
     from transformers import AutoModelForCausalLM, AutoTokenizer
@@ -79,7 +82,7 @@ def main():
         del m; torch.cuda.empty_cache()
     for spec in args.student:
         name, delta = spec.split("=", 1)
-        mq, _ = load_mosaic_qwen(args.model, delta, dtype=torch.bfloat16, device="cuda")
+        mq, _ = load_mosaic_qwen(args.model, delta, dtype=torch.bfloat16, device="cuda", keep_teacher=bool(args.keep_original))
         mq.fixed_skip()
         res[name] = run(mq.model, tok, items, "cuda"); print(name, json.dumps(res[name]), flush=True)
         from mmllm.gdn_inject import zero_long_outputs
@@ -95,6 +98,13 @@ def main():
                 for i, l in mq.layers.items():
                     for m, w in zip([m for m in (l.block.long_memory, l.block.cluster_memory) if m is not None], saved[i]):
                         m.proj_out.weight.copy_(w)
+        for cond in [c for c in args.keep_original.split(",") if c]:
+            layers = {"gdn": [i for i, l in mq.layers.items() if l.block_type == "linear_attention"],
+                      "attn": [i for i, l in mq.layers.items() if l.block_type == "full_attention"],
+                      "all": list(mq.layers)}[cond]
+            mq.keep_original(layers)
+            res[f"{name}/orig_{cond}"] = run(mq.model, tok, items, "cuda"); print(f"{name}/orig_{cond}", json.dumps(res[f"{name}/orig_{cond}"]), flush=True)
+            mq.keep_original(())
         Path(args.out).write_text(json.dumps(res, indent=1))
         del mq; torch.cuda.empty_cache()
     Path(args.out).write_text(json.dumps(res, indent=1))
