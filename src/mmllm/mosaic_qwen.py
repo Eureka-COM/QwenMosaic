@@ -989,16 +989,18 @@ class AttnShort(nn.Module):
         return None
 
     def _mask(self, T: int, device):
+        """Boolean (T, T), True = may attend: causal, and within the last `window` tokens (None = plain causal).
+        SDPA, not FlexAttention: Qwen's head dim of 256 needs more shared memory than an RTX 5090 has for the
+        FlexAttention backward kernel."""
+        if self.window <= 0 or self.window >= T:
+            return None
         key = (T, str(device))
         if key not in self._masks:
             if len(self._masks) > 8:
                 self._masks.clear()
-            W = self.window
-
-            def mod(b, h, q_idx, kv_idx):
-                ok = q_idx >= kv_idx
-                return ok & (q_idx < kv_idx + W) if W > 0 else ok
-            self._masks[key] = official._mask._create_block_mask(mod, None, None, T, T, device)
+            i = torch.arange(T, device=device)
+            d = i.view(T, 1) - i.view(1, T)
+            self._masks[key] = (d >= 0) & (d < self.window)
         return self._masks[key]
 
     def forward(self, x, mask, pos, cache=None):
@@ -1021,7 +1023,11 @@ class AttnShort(nn.Module):
         rep = q.shape[1] // k.shape[1]
         if rep > 1:
             k, v = k.repeat_interleave(rep, dim=1), v.repeat_interleave(rep, dim=1)
-        out = official._flex_dispatch(q, k, v, block_mask=self._mask(T, h.device), scale=a.scaling)
+        m = self._mask(T, h.device)
+        if m is None:
+            out = F.scaled_dot_product_attention(q, k, v, is_causal=True, scale=a.scaling)
+        else:
+            out = F.scaled_dot_product_attention(q, k, v, attn_mask=m, scale=a.scaling)
         out = out.transpose(1, 2).reshape(B, T, -1) * torch.sigmoid(gate)
         return a.o_proj(out).to(x.dtype), cache
 
