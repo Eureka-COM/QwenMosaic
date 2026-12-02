@@ -5,7 +5,8 @@ and converted students. Nothing here resembles the training rows of --recall-fac
     python scripts/mq_ruler.py --model M --haystack pg19-test.parquet --student NAME=DELTA ... --out DIR \
         [--lengths 4096,16384,32768] [--samples 32] [--no-teacher] [--long-bandwidth-gain G]
 
-Tasks (needles at random depths 5-90% of the context):
+Scoring: every content token of the answer must be the model's top prediction (the leading space and the trailing
+full stop are not scored). Tasks (needles at random depths 5-90% of the context):
   niah_noise     one "special magic number" in repeated filler sentences
   niah_book      the same in book text (PG-19)
   niah_multikey  book text with 1 target and 15 distractor needles of the same form
@@ -122,8 +123,15 @@ def build(task: str, L: int, tok, hay: Haystack, rng: random.Random):
     return ids, (enc(answer) if answer else None), cands, right
 
 
+def content_positions(tok, ans: list[int]) -> list[int]:
+    """The answer tokens that carry content: not the leading space or the trailing full stop (the teacher writes
+    ':' or ' ' there depending on the needle's wording, which is not what is being tested)."""
+    keep = [i for i, a in enumerate(ans) if tok.decode([a]).strip(" .:,\n") != ""]
+    return keep or list(range(len(ans)))
+
+
 @torch.no_grad()
-def score_model(model, samples, device) -> dict:
+def score_model(model, samples, device, tok) -> dict:
     from mq_assoc import logits_at
     res = {}
     for (task, L), items in samples.items():
@@ -133,7 +141,8 @@ def score_model(model, samples, device) -> dict:
                 full = ids + ans
                 pos = torch.arange(len(ids) - 1, len(full) - 1, device=device)
                 lg = logits_at(model, full, device, pos)
-                right += int(bool((lg.argmax(-1) == torch.tensor(ans, device=device)).all()))
+                keep = torch.tensor(content_positions(tok, ans), device=device)
+                right += int(bool((lg.argmax(-1)[keep] == torch.tensor(ans, device=device)[keep]).all()))
             else:
                 lg = logits_at(model, ids, device, torch.tensor([len(ids) - 1], device=device))[0]
                 right += int(int(torch.tensor(cands, device=device)[lg[cands].argmax()]) == cands[good])
@@ -192,7 +201,7 @@ def main() -> None:
     if not args.no_teacher:
         print("== teacher", flush=True)
         m = AutoModelForCausalLM.from_pretrained(args.model, dtype=torch.bfloat16).to(device).eval()
-        result["models"]["teacher"] = score_model(m, samples, device)
+        result["models"]["teacher"] = score_model(m, samples, device, tok)
         del m; torch.cuda.empty_cache(); save()
     gains = [float(g) for g in args.long_bandwidth_gain.split(",")]
     for spec in args.student:
@@ -203,7 +212,7 @@ def main() -> None:
             set_bandwidth_gain(g, args.bandwidth_n0)
             key = name if g == 0 else f"{name}/gain{g}"
             print("==", key, flush=True)
-            result["models"][key] = score_model(mq.model, samples, device)
+            result["models"][key] = score_model(mq.model, samples, device, tok)
             set_bandwidth_gain(0, args.bandwidth_n0)
             save()
         del mq; torch.cuda.empty_cache()
