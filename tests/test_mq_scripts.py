@@ -890,3 +890,8 @@ def test_t1_gdn_horizon_through_the_scripts(tiny_dir, tmp_path):
          "--eval-rows", 2, "--log-every", 1, "--device", "cpu", *CONV, "--delta-in", out / "delta", "--freeze-gdn-short",
          "--steps", 2, "--eval-every", 100, "--out", s2)
     assert json.loads((s2 / "delta" / "mq_config.json").read_text())["mq_config"]["gdn_horizon"] == 5
+    s3 = tmp_path / "s3"                    # a long-row stage from the stage-2 delta (vast_s3.sh)
+    _run("mq_stage2.py", "--model", tiny_dir / "model", "--data", tiny_dir / "docs.jsonl", "--seq-len", 96, "--bsz", 1,
+         "--positions", 64, "--eval-rows", 2, "--log-every", 1, "--device", "cpu", *CONV, "--delta-in", s2 / "delta",
+         "--freeze-gdn-short", "--lr-schedule", "cosine", "--steps", 2, "--eval-every", 100, "--out", s3)
+    assert json.loads((s3 / "delta" / "mq_config.json").read_text())["mq_config"]["gdn_horizon"] == 5
