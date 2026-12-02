@@ -154,6 +154,9 @@ def main() -> None:
     ap.add_argument("--n-label-prompts", type=int, default=100)
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--no-teacher", action="store_true", help="students only (the teacher measured in another run)")
+    ap.add_argument("--zero-long", default="",
+                    help="comma list of extra conditions per student with long (and cluster) memories set to 0: "
+                         "gdn (the layers that were Gated DeltaNet), attn (softmax attention layers), all")
     args = ap.parse_args()
 
     from transformers import AutoModelForCausalLM, AutoTokenizer
@@ -176,6 +179,21 @@ def main() -> None:
         mq, _ = load_mosaic_qwen(args.model, delta, dtype=dtype, device=device)
         mq.fixed_skip()
         result["models"][name] = run_model(mq.model, tok, device, args)
+        from mmllm.gdn_inject import zero_long_outputs
+        saved = {i: [m.proj_out.weight.detach().clone() for m in (l.block.long_memory, l.block.cluster_memory) if m is not None]
+                 for i, l in mq.layers.items()}
+        for cond in [c for c in args.zero_long.split(",") if c]:
+            layers = {"gdn": [i for i, l in mq.layers.items() if l.block_type == "linear_attention"],
+                      "attn": [i for i, l in mq.layers.items() if l.block_type == "full_attention"],
+                      "all": list(mq.layers)}[cond]
+            zero_long_outputs(mq, layers)
+            print(f"== {name} long memories zeroed: {cond} ({len(layers)} layers)", flush=True)
+            result["models"][f"{name}/zero_{cond}"] = run_model(mq.model, tok, device, args)
+            with torch.no_grad():
+                for i, l in mq.layers.items():
+                    for m, w in zip([m for m in (l.block.long_memory, l.block.cluster_memory) if m is not None], saved[i]):
+                        m.proj_out.weight.copy_(w)
+            (out / "assoc.json").write_text(json.dumps(result, indent=1))
         del mq
         torch.cuda.empty_cache() if device == "cuda" else None
         (out / "assoc.json").write_text(json.dumps(result, indent=1))
