@@ -923,3 +923,49 @@ def test_long_focus_parts_and_stage2_options(tiny_dir, tmp_path):
          "--steps", 2, "--eval-every", 100, "--out", s2)
     steps = [json.loads(l) for l in (s2 / "progress.jsonl").read_text().splitlines() if '"event": "step"' in l]
     assert steps and steps[-1]["focus_recall"] > 0 and steps[-1]["focus_long"] > 0
+
+
+def test_t2_attention_short_memory_reproduces_the_original(tiny_dir, tmp_path):
+    """attn_short=orig (T2): with every layer converted (GDN copied, attention copied), the long memories at zero
+    and the window covering the row, the model reproduces the original logits; a short window changes them;
+    the setting survives the delta; stage 1 (block, frozen short memories) and stage 2 run."""
+    from mmllm.gdn_inject import zero_long_outputs
+    from mmllm.mosaic_qwen import MQConfig, convert_to_mosaic_qwen
+    from transformers import AutoModelForCausalLM
+    load = lambda: AutoModelForCausalLM.from_pretrained(tiny_dir / "model", dtype=torch.float32).eval()
+    rows = torch.randint(10, 300, (2, 24))
+    with torch.no_grad():
+        want = load()(input_ids=rows).logits
+
+    def student(window, shared=False):
+        cfg = MQConfig(n_short_heads=2, n_long_heads=2, head_dim=16, window=window, skip=4, random_skip=0,
+                       replace="all", layout="short_flat", long_key_feature="plain",
+                       linear_short="gdn", attn_short="orig", gdn_shared=shared)
+        m = load()
+        mq = convert_to_mosaic_qwen(m, cfg)
+        zero_long_outputs(mq)
+        return m, mq
+    for shared in (False, True):
+        m, mq = student(0, shared)
+        with torch.no_grad():
+            assert torch.allclose(m(input_ids=rows, use_cache=False).logits, want, atol=1e-4), shared
+    m, mq = student(64)
+    with torch.no_grad():
+        assert torch.allclose(m(input_ids=rows, use_cache=False).logits, want, atol=1e-4)     # window > row
+    m, mq = student(4)
+    with torch.no_grad():
+        assert not torch.allclose(m(input_ids=rows, use_cache=False).logits, want, atol=1e-3)
+    mq.save_delta(tmp_path / "d")
+    assert json.loads((tmp_path / "d" / "mq_config.json").read_text())["mq_config"]["attn_short"] == "orig"
+    out, s2 = tmp_path / "s1", tmp_path / "s2"
+    _run("mq_stage1.py", "--model", tiny_dir / "model", "--data", tiny_dir / "docs.jsonl", "--seq-len", 48, "--bsz", 2,
+         "--eval-rows", 2, "--log-every", 1, "--device", "cpu", *CONV, "--replace", "all", "--layout", "short_flat",
+         "--long-key-feature", "plain", "--linear-short", "gdn", "--attn-short", "orig", "--window", 16,
+         "--init", "gdn", "--no-train-norms", "--freeze-gdn-short", "--unit", "block", "--steps", 2,
+         "--eval-every", 100, "--out", out)
+    init = [json.loads(l) for l in (out / "progress.jsonl").read_text().splitlines() if '"event": "init"' in l]
+    assert init and init[0]["long_zeroed"] > 0
+    _run("mq_stage2.py", "--model", tiny_dir / "model", "--data", tiny_dir / "docs.jsonl", "--seq-len", 48, "--bsz", 2,
+         "--eval-rows", 2, "--log-every", 1, "--device", "cpu", *CONV, "--delta-in", out / "delta", "--freeze-gdn-short",
+         "--steps", 2, "--eval-every", 100, "--out", s2)
+    assert json.loads((s2 / "delta" / "mq_config.json").read_text())["mq_config"]["attn_short"] == "orig"

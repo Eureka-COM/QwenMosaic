@@ -183,7 +183,7 @@ def main() -> None:
                     p.requires_grad_(False)
     if getattr(args, "freeze_gdn_short", False):     # T1: the copied Gated DeltaNets stay as they are
         for l in mq.layers.values():
-            if type(l.block.short_memory).__name__ == "GDNShort":
+            if type(l.block.short_memory).__name__ in ("GDNShort", "AttnShort"):
                 for p in l.block.short_memory.parameters():
                     p.requires_grad_(False)
     fast_ids = {id(p) for p in mq.memory_parameters() + mq.norm_parameters() + mq.lora_parameters() if p.requires_grad}

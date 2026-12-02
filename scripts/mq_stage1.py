@@ -56,6 +56,9 @@ def add_conversion_args(ap: argparse.ArgumentParser) -> None:
     ap.add_argument("--linear-short-heads", type=int, default=None)
     ap.add_argument("--gdn-shared", action="store_true",
                     help="with --linear-short gdn: run the original GDN modules in place (no copies, never trained; large models)")
+    ap.add_argument("--attn-short", default="mosaics", choices=["mosaics", "orig"],
+                    help="orig (T2): the attention layers' short memory is the layer's own attention over the last --window "
+                         "tokens (0 = all), frozen with --freeze-gdn-short; the Mosaics long memory reads beyond")
     ap.add_argument("--gdn-horizon", type=int, default=0,
                     help="with --linear-short gdn: cap the GDN's decay so it keeps at most 1%% of what it wrote H tokens "
                          "ago; the rest has to come from the layer's Mosaics long memory (0 = the teacher's GDN)")
@@ -114,7 +117,7 @@ def conversion_config(args, tok=None) -> MQConfig:
         init_seed=args.init_seed, base_model=args.model,
         linear_short=getattr(args, "linear_short", "mosaics"), linear_short_heads=getattr(args, "linear_short_heads", None),
         short_sinks=getattr(args, "short_sinks", 0), gdn_shared=getattr(args, "gdn_shared", False),
-        gdn_horizon=getattr(args, "gdn_horizon", 0),
+        gdn_horizon=getattr(args, "gdn_horizon", 0), attn_short=getattr(args, "attn_short", "mosaics"),
         **({"long_key_feature": args.long_key_feature} if getattr(args, "long_key_feature", None) else {}), **docs)
 
 
@@ -178,7 +181,7 @@ def main() -> None:
         mq.add_lora(r=args.lora_r)
     mq.set_trainable(memories=True, norms=not args.no_train_norms, lora=False)
     norm_names = ("attention_norm", "short_norm", "cluster_norm") + (("ffn_norm",) if block_unit else ())
-    frozen = ({id(p) for l in mq.layers.values() if type(l.block.short_memory).__name__ == "GDNShort"
+    frozen = ({id(p) for l in mq.layers.values() if type(l.block.short_memory).__name__ in ("GDNShort", "AttnShort")
                for p in l.block.short_memory.parameters()} if getattr(args, "freeze_gdn_short", False) else set())
     by_layer = {i: [p for m in l.memories() for p in m.parameters() if id(p) not in frozen] +
                    ([] if args.no_train_norms else [p for n in norm_names if getattr(l.block, n, None) is not None
@@ -213,7 +216,7 @@ def main() -> None:
         from mmllm.gdn_inject import inject, short_error, zero_long_outputs
         t1 = getattr(args, "linear_short", "mosaics") == "gdn"
         init_report = {"inject": {} if t1 else inject(mq)}
-        gdn = ([i for i, l in mq.layers.items() if type(l.block.short_memory).__name__ == "GDNShort"] if t1
+        gdn = ([i for i, l in mq.layers.items() if type(l.block.short_memory).__name__ in ("GDNShort", "AttnShort")] if t1
                else list(init_report["inject"]))
         init_report["long_zeroed"] = zero_long_outputs(mq, gdn)
         init_report["short_error"] = short_error(mq, model, packer.eval_rows(4, seed=4242), device, fit=not t1)

@@ -107,6 +107,10 @@ class MQConfig:
     #   is capped at ln(0.01)/H, so what it wrote H tokens ago is down to at most 1% (before the delta rule's own
     #   overwrites). Beyond that the layer has to read from its Mosaics long memory. 0 = the teacher's GDN as is.
     gdn_horizon: int = 0
+    #   attn_short = "orig" ("T2"): the softmax-attention layers' short memory is the layer's own attention (RoPE,
+    #   output gate, original weights), restricted to the last `window` tokens (0 = the whole row) -- Memory
+    #   Mosaics+'s sliding-window short memory with the teacher's weights. "mosaics": upstream's Mosaics memory.
+    attn_short: str = "mosaics"
     init_seed: int = 42
     base_model: str = ""
     upstream_commit: str = ""
@@ -398,7 +402,7 @@ class MosaicQwenLayer(GradientCheckpointingLayer):
 
     def _forward_cached(self, x, pkv):
         st, blk, i = self._st, self.block, self.layer_idx
-        if type(blk.short_memory).__name__ in ("DeltaNet", "GDNShort"):
+        if type(blk.short_memory).__name__ in ("DeltaNet", "GDNShort", "AttnShort"):
             raise NotImplementedError("generation with a DeltaNet / GDN short memory (M+, T1) is not supported yet: use use_cache=False")
         B, T, _ = x.shape
         store = pkv.__dict__.setdefault("_mq", {"layers": {}})
@@ -955,6 +959,73 @@ def _gdn_decay_cap(gdn: nn.Module, horizon: int):
             setattr(mod, n, fn)
 
 
+class AttnShort(nn.Module):
+    """T2 short memory of a softmax-attention layer: the layer's own Qwen3.5 attention (q/k norms, RoPE from the
+    decoder's rotary embedding, sigmoid output gate, GQA), reading only the last `window` tokens including itself
+    (0 = all). Same interface as the upstream memories, forward(x, mask, pos, cache) -> (out, cache); the passed
+    mask is not used (it is the Mosaics short memory's off-one window). No generation cache.
+    shared=True: holds the original module itself, outside the module tree (no parameters of its own)."""
+
+    def __init__(self, attn: nn.Module, rotary: nn.Module, window: int, shared: bool = False):
+        super().__init__()
+        self.shared, self.window = shared, int(window)
+        object.__setattr__(self, "_rotary", rotary)
+        if shared:
+            object.__setattr__(self, "_attn", attn)
+            for p in attn.parameters():
+                p.requires_grad_(False)
+        else:
+            self.attn = attn
+        self._masks: dict = {}
+
+    @property
+    def module(self) -> nn.Module:
+        return self._attn if self.shared else self.attn
+
+    def init_cache(self, bsz, max_seq_len, dtype, device):
+        return None
+
+    def init_weights(self, *args, **kwargs):
+        return None
+
+    def _mask(self, T: int, device):
+        key = (T, str(device))
+        if key not in self._masks:
+            if len(self._masks) > 8:
+                self._masks.clear()
+            W = self.window
+
+            def mod(b, h, q_idx, kv_idx):
+                ok = q_idx >= kv_idx
+                return ok & (q_idx < kv_idx + W) if W > 0 else ok
+            self._masks[key] = official._mask._create_block_mask(mod, None, None, T, T, device)
+        return self._masks[key]
+
+    def forward(self, x, mask, pos, cache=None):
+        if cache is not None:
+            raise NotImplementedError("generation with an attention short memory (T2) is not supported yet: use use_cache=False")
+        a = self.module
+        rope = sys.modules[type(a).__module__].apply_rotary_pos_emb
+        dt = next(a.parameters()).dtype
+        h = x.to(dt)
+        B, T, _ = h.shape
+        hd = a.head_dim
+        q, gate = torch.chunk(a.q_proj(h).view(B, T, -1, hd * 2), 2, dim=-1)
+        gate = gate.reshape(B, T, -1)
+        q = a.q_norm(q).transpose(1, 2)
+        k = a.k_norm(a.k_proj(h).view(B, T, -1, hd)).transpose(1, 2)
+        v = a.v_proj(h).view(B, T, -1, hd).transpose(1, 2)
+        pos_ids = torch.arange(T, device=h.device).unsqueeze(0).expand(B, T)
+        cos, sin = self._rotary(h, pos_ids)
+        q, k = rope(q, k, cos, sin)
+        rep = q.shape[1] // k.shape[1]
+        if rep > 1:
+            k, v = k.repeat_interleave(rep, dim=1), v.repeat_interleave(rep, dim=1)
+        out = official._flex_dispatch(q, k, v, block_mask=self._mask(T, h.device), scale=a.scaling)
+        out = out.transpose(1, 2).reshape(B, T, -1) * torch.sigmoid(gate)
+        return a.o_proj(out).to(x.dtype), cache
+
+
 class GDNShort(nn.Module):
     """T1 short memory: a copy of the layer's own Qwen3.5 Gated DeltaNet behind the upstream memory
     interface forward(x, mask, pos, cache) -> (out, cache). It reads the whole row as the original
@@ -1044,6 +1115,9 @@ def convert_to_mosaic_qwen(model: nn.Module, mq: MQConfig | None = None, keep_te
                 raise ValueError(f"layer {i}: the MLP has biases; the Mosaics block's FFN has none")
             assert ff.w1.weight.shape == mlp.gate_proj.weight.shape, (ff.w1.weight.shape, mlp.gate_proj.weight.shape)
             ff.w1.weight, ff.w3.weight, ff.w2.weight = mlp.gate_proj.weight, mlp.up_proj.weight, mlp.down_proj.weight
+            if kind == "full_attention" and mq.attn_short == "orig":
+                block.short_memory = AttnShort(layer.self_attn if mq.gdn_shared else copy.deepcopy(layer.self_attn),
+                                               text.rotary_emb, mq.window, shared=mq.gdn_shared)
             if kind == "linear_attention" and mq.linear_short == "gdn":
                 block.short_memory = (GDNShort(layer.linear_attn, shared=True, horizon=mq.gdn_horizon) if mq.gdn_shared
                                       else GDNShort(copy.deepcopy(layer.linear_attn), horizon=mq.gdn_horizon))
