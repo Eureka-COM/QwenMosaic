@@ -31,6 +31,9 @@ log "start on $(nvidia-smi --query-gpu=name,memory.total --format=csv,noheader |
 [ -d "$W/QwenMosaic" ] || git clone -q -b "$BRANCH" "$REPO" "$W/QwenMosaic"
 cd "$W/QwenMosaic" && git pull -q; git log --oneline -1
 pip install -q --default-timeout=60 --retries 10 -e . "transformers>=5.2,<5.23" pyarrow datasets safetensors ninja accelerate flash-linear-attention huggingface_hub
+# an old cached image (torch 2.5 / cu121) cannot run on an RTX 5090 nor import flash-linear-attention: move to cu128
+python -c "import torch,sys; sys.exit(0 if tuple(int(x) for x in torch.__version__.split('+')[0].split('.')[:2]) >= (2, 7) else 1)" \
+  || pip install -q -U torch torchvision --index-url https://download.pytorch.org/whl/cu128
 
 python - <<E
 import os, shutil
