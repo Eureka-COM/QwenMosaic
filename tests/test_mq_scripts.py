@@ -895,3 +895,31 @@ def test_t1_gdn_horizon_through_the_scripts(tiny_dir, tmp_path):
          "--positions", 64, "--eval-rows", 2, "--log-every", 1, "--device", "cpu", *CONV, "--delta-in", s2 / "delta",
          "--freeze-gdn-short", "--lr-schedule", "cosine", "--steps", 2, "--eval-every", 100, "--out", s3)
     assert json.loads((s3 / "delta" / "mq_config.json").read_text())["mq_config"]["gdn_horizon"] == 5
+
+
+def test_long_focus_parts_and_stage2_options(tiny_dir, tmp_path):
+    """RecallInserter keeps the row length and points at the answers; pick_positions puts the answers and the
+    long-dependency positions first; stage 2 runs with --recall-facts and --long-focus."""
+    from transformers import AutoTokenizer
+    from mmllm.mq_longfocus import RecallInserter, pick_positions
+    tok = AutoTokenizer.from_pretrained(tiny_dir / "model")
+    row = list(range(10, 10 + 600))
+    ins = RecallInserter(tok, n_facts=3, seed=1)
+    new, focus = ins.apply(row)
+    assert len(new) == len(row) and focus and all(0 <= p < len(row) - 1 for p in focus)
+    assert min(focus) > 0.5 * len(row)
+    sc = torch.zeros(599); sc[[100, 200, 300]] = torch.tensor([2.0, 0.1, 1.0])
+    pos, nr, nl = pick_positions(600, 20, torch.Generator().manual_seed(0), focus[:2], sc, n_long=5, min_score=0.5)
+    assert pos[:2].tolist() == focus[:2] and pos[2:4].tolist() == [100, 300] and nr == 2 and nl == 2
+    assert len(set(pos.tolist())) == 20
+    out, s2 = tmp_path / "s1", tmp_path / "s2"
+    _run("mq_stage1.py", "--model", tiny_dir / "model", "--data", tiny_dir / "docs.jsonl", "--seq-len", 48, "--bsz", 2,
+         "--eval-rows", 2, "--log-every", 1, "--device", "cpu", *CONV, "--replace", "all", "--layout", "short_flat",
+         "--long-key-feature", "plain", "--linear-short", "gdn", "--init", "gdn", "--no-train-norms", "--gdn-horizon", 5,
+         "--freeze-gdn-short", "--unit", "block", "--steps", 2, "--eval-every", 100, "--out", out)
+    _run("mq_stage2.py", "--model", tiny_dir / "model", "--data", tiny_dir / "docs.jsonl", "--seq-len", 320, "--bsz", 2,
+         "--positions", 32, "--eval-rows", 2, "--log-every", 1, "--device", "cpu", *CONV, "--delta-in", out / "delta",
+         "--freeze-gdn-short", "--recall-facts", 1, "--long-focus", 8, "--long-window", 32, "--long-min", 0.0,
+         "--steps", 2, "--eval-every", 100, "--out", s2)
+    steps = [json.loads(l) for l in (s2 / "progress.jsonl").read_text().splitlines() if '"event": "step"' in l]
+    assert steps and steps[-1]["focus_recall"] > 0 and steps[-1]["focus_long"] > 0

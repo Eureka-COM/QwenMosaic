@@ -27,6 +27,7 @@ optim.pt, result.json. Resume with --resume <an earlier --out>.
 import argparse
 import json
 import math
+import random
 import sys
 import time
 from pathlib import Path
@@ -108,6 +109,15 @@ def main() -> None:
     ap.add_argument("--mask-teacher-nll", type=float, default=None,
                     help="score only positions where the teacher's loss on the actual next token is at most this "
                          "(8 = the 'hard' positions of the 27B report, where the teacher itself is far off, are left out)")
+    ap.add_argument("--recall-facts", type=int, default=0,
+                    help="write N invented facts early in each row and ask for them near its end; the KL is taken at "
+                         "the answers (src/mmllm/mq_longfocus.py)")
+    ap.add_argument("--recall-rows", type=float, default=1.0, help="share of the rows that get --recall-facts")
+    ap.add_argument("--long-focus", type=int, default=0,
+                    help="per row, up to N of the KL positions are those where the teacher gains most from context "
+                         "beyond --long-window tokens (needs 2 extra teacher passes)")
+    ap.add_argument("--long-window", type=int, default=2048)
+    ap.add_argument("--long-min", type=float, default=0.5, help="nats: the least gain that makes a long-focus position")
     ap.add_argument("--loss-chunk", type=int, default=128, help="positions per vocabulary projection in the loss")
     ap.add_argument("--grad-checkpoint", action="store_true")
     ap.add_argument("--eval-every", type=int, default=200)
@@ -273,6 +283,12 @@ def main() -> None:
     gen = torch.Generator(device="cpu").manual_seed(args.seed + 17 + 1000 * dd.rank)
     gen_prog = torch.Generator(device="cpu").manual_seed(args.seed + 29)
     kept_sum = 0
+    if (args.recall_facts or args.long_focus) and args.mask_teacher_nll is not None:
+        raise SystemExit("--recall-facts / --long-focus do not combine with --mask-teacher-nll")
+    from mmllm.mq_longfocus import RecallInserter, long_dependency, pick_positions
+    inserter = RecallInserter(tok, args.recall_facts, seed=args.seed + 7 + 1000 * dd.rank) if args.recall_facts else None
+    rng_rows = random.Random(args.seed + 11 + 1000 * dd.rank)
+    focus_agg = {"recall": 0, "long": 0, "rows": 0}
     while step < total_steps:
         if dd.any(dd.main and budget.exhausted(), device):
             stopped = "budget"
@@ -282,7 +298,15 @@ def main() -> None:
             g["lr"] = lr_at(step, total_steps, g["base_lr"], args.warmup, args.lr_min_ratio, args.lr_schedule) * ease
         model.train()
         for _ in range(args.accum):
-            ids = packer.batch(args.bsz).to(device)
+            ids = packer.batch(args.bsz)
+            recall = [None] * ids.shape[0]
+            if inserter is not None:
+                rows_l = ids.tolist()
+                for b in range(len(rows_l)):
+                    if rng_rows.random() < args.recall_rows:
+                        rows_l[b], recall[b] = inserter.apply(rows_l[b])
+                ids = torch.tensor(rows_l, dtype=torch.long)
+            ids = ids.to(device)
             B, T = ids.shape
             mq.fixed_skip()
             with amp:
@@ -298,6 +322,19 @@ def main() -> None:
                 n_sel = min(P, min(len(c) for c in cand))
                 sel = torch.stack([c[:n_sel] for c in cand]).to(device)               # (B, n_sel)
                 del nll_t, keep
+            elif inserter is not None or args.long_focus:
+                score = None
+                if args.long_focus and T > args.long_window:
+                    nll_full = target_nll(teacher.lm_head(), h_t[:, :-1], ids[:, 1:], chunk=args.loss_chunk * 2, amp=amp)
+                    score = long_dependency(teacher, ids, nll_full, args.long_window, args.loss_chunk * 2, amp)
+                    del nll_full
+                picks = []
+                for b in range(B):
+                    pos, nr, nl = pick_positions(T, P, gen, recall[b], None if score is None else score[b].cpu(),
+                                                 args.long_focus, args.long_min)
+                    picks.append(pos)
+                    focus_agg["recall"] += nr; focus_agg["long"] += nl; focus_agg["rows"] += 1
+                sel = torch.stack(picks).to(device)
             else:
                 sel = torch.stack([torch.randperm(T - 1, generator=gen)[:P] for _ in range(B)]).to(device)   # (B, P)
             n_sel = sel.shape[1]
@@ -363,7 +400,11 @@ def main() -> None:
                      hidden=round(agg["hid"] / n, 5), cos=round(agg["cos"] / n, 5), masked=round(agg["masked"] / n, 4),
                      lr=round(opt.param_groups[0]["lr"], 7),
                      tok_per_s=round((tokens - tok_log) / max(now - t_log, 1e-6), 1),
-                     **({"orig_layers": round(kept_sum / n, 1)} if args.progressive > 0 else {}), **gpu_stats(detail=early))
+                     **({"orig_layers": round(kept_sum / n, 1)} if args.progressive > 0 else {}),
+                     **({"focus_recall": round(focus_agg["recall"] / max(focus_agg["rows"], 1), 1),
+                         "focus_long": round(focus_agg["long"] / max(focus_agg["rows"], 1), 1)} if focus_agg["rows"] else {}),
+                     **gpu_stats(detail=early))
+            focus_agg = {"recall": 0, "long": 0, "rows": 0}
             agg = {"kl": 0.0, "ce": 0.0, "hid": 0.0, "cos": 0.0, "masked": 0.0, "n": 0}
             kept_sum = 0
             t_log, tok_log = now, tokens
