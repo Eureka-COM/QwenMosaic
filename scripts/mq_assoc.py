@@ -5,7 +5,7 @@ tokens are checked teacher-forced):
 
   pairs   N key-value pairs ("ID QKVW -> 4821", one per line, random), then Q queries of keys from
           the list. A query is right when every token of its value is the top token at its position.
-          N in --pairs (8 .. 512: the farthest pair is up to several thousand tokens back).
+          N in --pairs (8 .. 512: the farthest pair is up to several thousand tokens back; 3000 is about 32k tokens). accuracy_far_half: only the queries whose pair was written in the first half of the list.
   labels  in-context learning with anonymous labels: k examples "Item: <word>\nGroup: <letter>" whose
           letters stand for hidden categories (animals, fruits, ...), the letter-to-category map drawn
           anew per prompt; then a query item not among the examples. Right when the right letter is the
@@ -64,7 +64,7 @@ def pairs_prompts(tok, n_pairs: int, n_prompts: int, n_queries: int, seed: int):
             a = tok(f" {vals[qi]}", add_special_tokens=False).input_ids
             nl = tok("\n", add_special_tokens=False).input_ids
             ids = ids + q
-            spans.append((len(ids), len(ids) + len(a)))
+            spans.append((len(ids), len(ids) + len(a), qi < n_pairs // 2))   # True: written in the first half
             ids = ids + a + nl
         out.append((ids, spans))
     return out
@@ -105,22 +105,26 @@ def logits_at(model, ids, device, positions):
 def run_model(model, tok, device, args) -> dict:
     res = {"pairs": {}, "labels": {}}
     for n in [int(v) for v in args.pairs.split(",")]:
-        right = total = 0
+        right = total = far_right = far_total = 0
         lp, lens = [], []
         for ids, spans in pairs_prompts(tok, n, args.n_pairs_prompts, args.queries, args.seed):
-            pos = [p for a, b in spans for p in range(a - 1, b - 1)]
+            pos = [p for a, b, _ in spans for p in range(a - 1, b - 1)]
             lg = logits_at(model, ids, device, torch.tensor(pos, device=device))
             logp = F.log_softmax(lg, -1)
             lens.append(len(ids))
             i = 0
-            for a, b in spans:
+            for a, b, far in spans:
                 tgt = torch.tensor(ids[a:b], device=device)
                 pred = lg[i:i + b - a].argmax(-1)
-                right += int(bool((pred == tgt).all()))
+                ok = int(bool((pred == tgt).all()))
+                right += ok
                 total += 1
+                far_right += ok * far
+                far_total += far
                 lp.append(logp[i:i + b - a].gather(-1, tgt[:, None]).sum().item())
                 i += b - a
         res["pairs"][n] = {"accuracy": round(right / total, 4), "mean_logp": round(sum(lp) / len(lp), 3),
+                           "accuracy_far_half": round(far_right / far_total, 4) if far_total else None,
                            "queries": total, "tokens_mean": round(sum(lens) / len(lens))}
         print(json.dumps({"pairs": n, **res["pairs"][n]}), flush=True)
     for k in [int(v) for v in args.shots.split(",")]:
@@ -149,6 +153,7 @@ def main() -> None:
     ap.add_argument("--shots", default="4,16,64")
     ap.add_argument("--n-label-prompts", type=int, default=100)
     ap.add_argument("--seed", type=int, default=0)
+    ap.add_argument("--no-teacher", action="store_true", help="students only (the teacher measured in another run)")
     args = ap.parse_args()
 
     from transformers import AutoModelForCausalLM, AutoTokenizer
@@ -159,10 +164,12 @@ def main() -> None:
     out = Path(args.out); out.mkdir(parents=True, exist_ok=True)
     result = {"args": vars(args), "models": {}}
     t0 = time.time()
-    print("== teacher", flush=True)
-    m = AutoModelForCausalLM.from_pretrained(args.model, dtype=dtype).to(device).eval()
-    result["models"]["teacher"] = run_model(m, tok, device, args)
-    del m
+    if not args.no_teacher:
+        print("== teacher", flush=True)
+        m = AutoModelForCausalLM.from_pretrained(args.model, dtype=dtype).to(device).eval()
+        result["models"]["teacher"] = run_model(m, tok, device, args)
+        del m
+        (out / "assoc.json").write_text(json.dumps(result, indent=1))
     for spec in args.student:
         name, delta = spec.split("=", 1)
         print("==", name, flush=True)
