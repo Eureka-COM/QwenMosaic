@@ -63,6 +63,8 @@ def main():
     ap.add_argument("--student", action="append", default=[])
     ap.add_argument("--n", type=int, default=400)
     ap.add_argument("--out", required=True)
+    ap.add_argument("--no-teacher", action="store_true")
+    ap.add_argument("--zero-long", default="", help="comma list of extra conditions: gdn, attn, all (long memories set to 0)")
     args = ap.parse_args()
     import pyarrow.parquet as pq
     from transformers import AutoModelForCausalLM, AutoTokenizer
@@ -71,14 +73,29 @@ def main():
     rows = pq.read_table(args.mmlu).to_pylist()
     items = random.Random(1).sample(rows, args.n)
     res = {}
-    m = AutoModelForCausalLM.from_pretrained(args.model, dtype=torch.bfloat16).cuda().eval()
-    res["teacher"] = run(m, tok, items, "cuda"); print("teacher", json.dumps(res["teacher"]), flush=True)
-    del m; torch.cuda.empty_cache()
+    if not args.no_teacher:
+        m = AutoModelForCausalLM.from_pretrained(args.model, dtype=torch.bfloat16).cuda().eval()
+        res["teacher"] = run(m, tok, items, "cuda"); print("teacher", json.dumps(res["teacher"]), flush=True)
+        del m; torch.cuda.empty_cache()
     for spec in args.student:
         name, delta = spec.split("=", 1)
         mq, _ = load_mosaic_qwen(args.model, delta, dtype=torch.bfloat16, device="cuda")
         mq.fixed_skip()
         res[name] = run(mq.model, tok, items, "cuda"); print(name, json.dumps(res[name]), flush=True)
+        from mmllm.gdn_inject import zero_long_outputs
+        saved = {i: [m.proj_out.weight.detach().clone() for m in (l.block.long_memory, l.block.cluster_memory) if m is not None]
+                 for i, l in mq.layers.items()}
+        for cond in [c for c in args.zero_long.split(",") if c]:
+            layers = {"gdn": [i for i, l in mq.layers.items() if l.block_type == "linear_attention"],
+                      "attn": [i for i, l in mq.layers.items() if l.block_type == "full_attention"],
+                      "all": list(mq.layers)}[cond]
+            zero_long_outputs(mq, layers)
+            res[f"{name}/zero_{cond}"] = run(mq.model, tok, items, "cuda"); print(f"{name}/zero_{cond}", json.dumps(res[f"{name}/zero_{cond}"]), flush=True)
+            with torch.no_grad():
+                for i, l in mq.layers.items():
+                    for m, w in zip([m for m in (l.block.long_memory, l.block.cluster_memory) if m is not None], saved[i]):
+                        m.proj_out.weight.copy_(w)
+        Path(args.out).write_text(json.dumps(res, indent=1))
         del mq; torch.cuda.empty_cache()
     Path(args.out).write_text(json.dumps(res, indent=1))
 

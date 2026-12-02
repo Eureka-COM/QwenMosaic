@@ -51,6 +51,12 @@ def load_items(d: Path, n: int, seed: int) -> dict[str, list[tuple[str, list[str
         ctx = f"The following is a multiple choice question about {r['subject'].replace('_', ' ')}.\n\n{r['question']}{opts}\nAnswer:"
         items.append((ctx, [" A", " B", " C", " D"], int(r["answer"]), False))
     out["MMLU"] = rng.sample(items, min(n, len(items)))
+    jp = d / "jcqa-validation.parquet"
+    if jp.exists():                                   # JCommonsenseQA (sbintuitions/JCommonsenseQA), answer text scored
+        rows = pq.read_table(jp).to_pylist()
+        items = [(f"質問: {r['question']}\n答え:", [f" {r[f'choice{i}']}" for i in range(5)], int(r["label"]), False)
+                 for r in rows]
+        out["JCQA"] = rng.sample(items, min(n, len(items)))
     return out
 
 
