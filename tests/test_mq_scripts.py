@@ -969,3 +969,80 @@ def test_t2_attention_short_memory_reproduces_the_original(tiny_dir, tmp_path):
          "--eval-rows", 2, "--log-every", 1, "--device", "cpu", *CONV, "--delta-in", out / "delta", "--freeze-gdn-short",
          "--steps", 2, "--eval-every", 100, "--out", s2)
     assert json.loads((s2 / "delta" / "mq_config.json").read_text())["mq_config"]["attn_short"] == "orig"
+
+
+def test_lm_data_rows_and_focus_answers(tiny_dir, tmp_path):
+    """corpus/lm (docs/plan-lm-data-2026-12-02.md): the generator's JSON is parsed and checked against the passage;
+    chat rows are never cut with --focus-answers, the focus positions predict exactly the assistant tokens, and
+    stage 2 takes the KL there."""
+    sys.path.insert(0, str(ROOT / "corpus" / "lm"))
+    import build
+    from transformers import AutoTokenizer
+    from mmllm.mq_data import RowPacker, load_source
+    assert build.parse_qa('```json\n{"question": "Who reads?", "answer": "the model"}\n```') == ("Who reads?", "the model")
+    assert build.parse_qa("no json") is None
+    assert build.norm("「赤い 苺」。") == build.norm("赤い苺") and build.norm("The Model.") == "themodel"
+    rng = random.Random(0)
+    d = {"lang": "en", "title": "t", "text": "x " * 50}
+    qas = [{"q": f"q{i}", "a": f"a{i}", "tok_start": i} for i in range(4)]
+    for _ in range(4):
+        r = build.build_qa_row(d, list(qas), rng)
+        assert r["messages"][-1]["role"] == "assistant" and len(r["qa"]) == 4
+    tok = AutoTokenizer.from_pretrained(tiny_dir / "model")
+    words = "memory mosaic key value the a of reads writes token layer model".split()
+    chats = tmp_path / "chats.jsonl"
+    with chats.open("w") as f:
+        for i in range(40):
+            doc = " ".join(rng.choice(words) for _ in range(rng.randrange(60, 120)))
+            msgs = [{"role": "user", "content": doc + " question"}, {"role": "assistant", "content": "kernel norm gate"}]
+            f.write(json.dumps({"messages": msgs}) + "\n")
+    srcs = [load_source(f"{chats}:messages@2"), load_source(str(tiny_dir / "docs.jsonl"))]
+    pk = RowPacker(tok, srcs, 200, seed=0, holdout=2, whole_chats=True)
+    ans = set(tok("kernel norm gate", add_special_tokens=False).input_ids)
+    x = pk.batch(4)
+    assert sum(len(f) for f in pk.last_focus) > 0
+    for b, f in enumerate(pk.last_focus):
+        row = x[b].tolist()
+        assert all(row[p + 1] in ans for p in f)
+        assert len(f) % 3 == 0              # answers are never cut at the row's end
+    # without --focus-answers the rows are cut as before and no focus is kept
+    pk0 = RowPacker(tok, srcs, 200, seed=0, holdout=2)
+    pk0.batch(2)
+    assert pk0.last_focus == [[], []]
+    out, s2 = tmp_path / "s1", tmp_path / "s2"
+    _run("mq_stage1.py", "--model", tiny_dir / "model", "--data", tiny_dir / "docs.jsonl", "--seq-len", 48, "--bsz", 2,
+         "--eval-rows", 2, "--log-every", 1, "--device", "cpu", *CONV, "--replace", "all", "--layout", "short_flat",
+         "--long-key-feature", "plain", "--linear-short", "gdn", "--init", "gdn", "--no-train-norms",
+         "--freeze-gdn-short", "--unit", "block", "--lora-r", 0, "--steps", 2, "--eval-every", 100, "--out", out)
+    _run("mq_stage2.py", "--model", tiny_dir / "model", "--data", f"{chats}:messages@2", "--data", tiny_dir / "docs.jsonl",
+         "--seq-len", 200, "--bsz", 2, "--positions", 16, "--eval-rows", 2, "--log-every", 1, "--device", "cpu", *CONV,
+         "--delta-in", out / "delta", "--freeze-gdn-short", "--focus-answers", 8, "--train", "mem", "--steps", 2,
+         "--eval-every", 100, "--out", s2)
+    from safetensors import safe_open
+    with safe_open(str(next((s2 / "delta").glob("*.safetensors"))), "pt") as f:
+        assert not [k for k in f.keys() if "lora" in k]          # long memories only: no LoRA anywhere
+    steps = [json.loads(l) for l in (s2 / "progress.jsonl").read_text().splitlines() if '"event": "step"' in l]
+    assert steps and steps[-1]["focus_recall"] > 0
+
+
+def test_t2_attention_blocks_match_the_full_mask(tiny_dir):
+    """Rows longer than AttnShort.CHUNK_FROM are attended in query blocks; the result (and its gradient) equals the
+    T x T masked attention."""
+    from mmllm.mosaic_qwen import AttnShort, MQConfig, convert_to_mosaic_qwen
+    from transformers import AutoModelForCausalLM
+    m = AutoModelForCausalLM.from_pretrained(tiny_dir / "model", dtype=torch.float32).eval()
+    cfg = MQConfig(n_short_heads=2, n_long_heads=2, head_dim=16, window=7, skip=4, random_skip=0, replace="all",
+                   layout="short_flat", long_key_feature="plain", linear_short="gdn", attn_short="orig")
+    convert_to_mosaic_qwen(m, cfg)
+    sm = next(x for x in m.modules() if isinstance(x, AttnShort))
+    x = torch.randn(2, 70, m.config.hidden_size, requires_grad=True)
+    full, _ = sm(x, None, None)
+    g_full = torch.autograd.grad(full.square().sum(), x)[0]
+    old = (AttnShort.CHUNK_FROM, AttnShort.BLOCK)
+    AttnShort.CHUNK_FROM, AttnShort.BLOCK = 16, 10
+    try:
+        blk, _ = sm(x, None, None)
+        g_blk = torch.autograd.grad(blk.square().sum(), x)[0]
+    finally:
+        AttnShort.CHUNK_FROM, AttnShort.BLOCK = old
+    assert torch.allclose(full, blk, atol=1e-5) and torch.allclose(g_full, g_blk, atol=1e-4)

@@ -1003,6 +1003,23 @@ class AttnShort(nn.Module):
             self._masks[key] = (d >= 0) & (d < self.window)
         return self._masks[key]
 
+    CHUNK_FROM = 4096      # rows longer than this are attended in query blocks (no T x T mask: 32k rows fit)
+    BLOCK = 1024
+
+    def _windowed_by_blocks(self, q, k, v, scale):
+        """The same windowed causal attention, one block of queries at a time against only the keys its window can
+        reach: memory grows with T * (block + window) instead of T * T."""
+        T = q.shape[2]
+        bq = max(self.BLOCK, self.window)
+        outs = []
+        for s in range(0, T, bq):
+            e = min(T, s + bq)
+            ks = max(0, s - self.window + 1)
+            d = (torch.arange(s, e, device=q.device).view(-1, 1) - torch.arange(ks, e, device=q.device).view(1, -1))
+            m = (d >= 0) & (d < self.window)
+            outs.append(F.scaled_dot_product_attention(q[:, :, s:e], k[:, :, ks:e], v[:, :, ks:e], attn_mask=m, scale=scale))
+        return torch.cat(outs, dim=2)
+
     def forward(self, x, mask, pos, cache=None):
         if cache is not None:
             raise NotImplementedError("generation with an attention short memory (T2) is not supported yet: use use_cache=False")
@@ -1023,11 +1040,14 @@ class AttnShort(nn.Module):
         rep = q.shape[1] // k.shape[1]
         if rep > 1:
             k, v = k.repeat_interleave(rep, dim=1), v.repeat_interleave(rep, dim=1)
-        m = self._mask(T, h.device)
-        if m is None:
-            out = F.scaled_dot_product_attention(q, k, v, is_causal=True, scale=a.scaling)
+        if 0 < self.window < T and T > self.CHUNK_FROM:
+            out = self._windowed_by_blocks(q, k, v, a.scaling)
         else:
-            out = F.scaled_dot_product_attention(q, k, v, attn_mask=m, scale=a.scaling)
+            m = self._mask(T, h.device)
+            if m is None:
+                out = F.scaled_dot_product_attention(q, k, v, is_causal=True, scale=a.scaling)
+            else:
+                out = F.scaled_dot_product_attention(q, k, v, attn_mask=m, scale=a.scaling)
         out = out.transpose(1, 2).reshape(B, T, -1) * torch.sigmoid(gate)
         return a.o_proj(out).to(x.dtype), cache
 

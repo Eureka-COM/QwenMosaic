@@ -110,8 +110,13 @@ def sep_token_id(tok) -> int:
 
 class RowPacker:
     def __init__(self, tok, sources: list[Source], seq_len: int, seed: int = 0, max_doc: int | None = None,
-                 holdout: int = 64, sep_id: int | None = None, min_doc_chars: int = 32) -> None:
+                 holdout: int = 64, sep_id: int | None = None, min_doc_chars: int = 32, whole_chats: bool = False) -> None:
+        """whole_chats: a chat document is never cut at the end of a row (one that does not fit what is left is
+        skipped, and the row is filled with other documents), and `last_focus` holds, per row of the last batch,
+        the positions whose next token is a token of an assistant turn (docs/plan-lm-data-2026-12-02.md 3)."""
         self.tok, self.sources, self.seq_len = tok, sources, seq_len
+        self.whole_chats = whole_chats
+        self.last_focus: list[list[int]] = []
         self.max_doc = max_doc or seq_len
         self.min_doc_chars = min_doc_chars
         self.sep_id = int(sep_id) if sep_id is not None else sep_token_id(tok)
@@ -124,13 +129,31 @@ class RowPacker:
         self.docs_used = 0
 
     def _encode(self, src: Source, doc) -> list[int]:
+        return self._encode_focus(src, doc)[0]
+
+    def _encode_focus(self, src: Source, doc) -> tuple[list[int], list[int]]:
+        """Token ids of a document, and (whole_chats) the indices of its tokens inside assistant turns."""
         if src.is_chat and getattr(self.tok, "chat_template", None):
-            text = self.tok.apply_chat_template(_as_messages(doc), tokenize=False, add_generation_prompt=False)
+            msgs = _as_messages(doc)
+            text = self.tok.apply_chat_template(msgs, tokenize=False, add_generation_prompt=False)
         elif src.is_chat:        # a base model without a chat template: the turns as plain text
-            text = "\n\n".join(f"{m['role']}: {m['content']}" for m in _as_messages(doc))
+            msgs = _as_messages(doc)
+            text = "\n\n".join(f"{m['role']}: {m['content']}" for m in msgs)
         else:
-            text = doc
-        return self.tok(text, add_special_tokens=False).input_ids[: self.max_doc]
+            return self.tok(doc, add_special_tokens=False).input_ids[: self.max_doc], []
+        if not self.whole_chats:
+            return self.tok(text, add_special_tokens=False).input_ids[: self.max_doc], []
+        spans, at = [], 0
+        for m in msgs:                                    # assistant contents, found in order in the rendered text
+            k = text.find(m["content"], at) if m["content"] else -1
+            if k < 0:
+                continue
+            if m["role"] == "assistant":
+                spans.append((k, k + len(m["content"])))
+            at = k + len(m["content"])
+        enc = self.tok(text, add_special_tokens=False, return_offsets_mapping=True)
+        focus = [i for i, (a, b) in enumerate(enc.offset_mapping) if any(a < e and b > s for s, e in spans)]
+        return list(enc.input_ids), focus
 
     def _pick(self, rng, held_out: bool):
         x = rng.random() * self.total_w
@@ -143,22 +166,35 @@ class RowPacker:
         return s, s.docs[idx]
 
     def _row(self, rng, held_out: bool) -> list[int]:
+        return self._row_focus(rng, held_out)[0]
+
+    def _row_focus(self, rng, held_out: bool) -> tuple[list[int], list[int]]:
         ids: list[int] = []
+        focus: list[int] = []
         tries = 0
         while len(ids) < self.seq_len and tries < 10_000:
             tries += 1
             src, doc = self._pick(rng, held_out)
             if not src.is_chat and len(doc) < self.min_doc_chars:
                 continue
-            ids += self._encode(src, doc) + [self.sep_id]
+            enc, f = self._encode_focus(src, doc)
+            if self.whole_chats and src.is_chat and len(ids) + len(enc) > self.seq_len:
+                if len(enc) > self.seq_len and not ids:
+                    enc, f = enc[: self.seq_len], [i for i in f if i < self.seq_len]   # longer than a row: cut once
+                else:
+                    continue
+            focus += [len(ids) + i - 1 for i in f if len(ids) + i >= 1]     # the position that predicts the token
+            ids += enc + [self.sep_id]
             if not held_out:
                 self.docs_used += 1
         if len(ids) < self.seq_len:
             raise RuntimeError("could not fill a row: documents too short or too few")
-        return ids[: self.seq_len]
+        return ids[: self.seq_len], [p for p in focus if p < self.seq_len - 1]
 
     def batch(self, bsz: int) -> torch.Tensor:
-        return torch.tensor([self._row(self.rng, False) for _ in range(bsz)], dtype=torch.long)
+        rows = [self._row_focus(self.rng, False) for _ in range(bsz)]
+        self.last_focus = [f for _, f in rows]
+        return torch.tensor([r for r, _ in rows], dtype=torch.long)
 
     def eval_rows(self, n: int, seed: int = 1234) -> torch.Tensor:
         """Fixed rows from the held-out documents (the same for every call with the same seed)."""
@@ -407,4 +443,5 @@ def make_packer(kind: str, tok, sources, seq_len: int, seed: int = 0, max_doc: i
     if kind == "cluster":
         return ClusterRowPacker(tok, sources, seq_len, seed=seed, max_doc=max_doc, **cluster_kw)
     assert kind == "random", kind
-    return RowPacker(tok, sources, seq_len, seed=seed, max_doc=max_doc, holdout=holdout)
+    return RowPacker(tok, sources, seq_len, seed=seed, max_doc=max_doc, holdout=holdout,
+                     whole_chats=cluster_kw.pop("whole_chats", False))

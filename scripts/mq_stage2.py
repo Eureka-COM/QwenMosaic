@@ -113,6 +113,11 @@ def main() -> None:
                     help="write N invented facts early in each row and ask for them near its end; the KL is taken at "
                          "the answers (src/mmllm/mq_longfocus.py)")
     ap.add_argument("--recall-rows", type=float, default=1.0, help="share of the rows that get --recall-facts")
+    ap.add_argument("--focus-answers", type=int, default=0,
+                    help="per row, up to N of the KL positions are the assistant tokens of chat documents (which are "
+                         "then never cut at a row's end; docs/plan-lm-data-2026-12-02.md 3)")
+    ap.add_argument("--whole-chats", action="store_true", help="chat documents are never cut at a row's end "
+                    "(implied by --focus-answers)")
     ap.add_argument("--long-focus", type=int, default=0,
                     help="per row, up to N of the KL positions are those where the teacher gains most from context "
                          "beyond --long-window tokens (needs 2 extra teacher passes)")
@@ -283,8 +288,8 @@ def main() -> None:
     gen = torch.Generator(device="cpu").manual_seed(args.seed + 17 + 1000 * dd.rank)
     gen_prog = torch.Generator(device="cpu").manual_seed(args.seed + 29)
     kept_sum = 0
-    if (args.recall_facts or args.long_focus) and args.mask_teacher_nll is not None:
-        raise SystemExit("--recall-facts / --long-focus do not combine with --mask-teacher-nll")
+    if (args.recall_facts or args.long_focus or args.focus_answers) and args.mask_teacher_nll is not None:
+        raise SystemExit("--recall-facts / --long-focus / --focus-answers do not combine with --mask-teacher-nll")
     from mmllm.mq_longfocus import RecallInserter, long_dependency, pick_positions
     inserter = RecallInserter(tok, args.recall_facts, seed=args.seed + 7 + 1000 * dd.rank) if args.recall_facts else None
     rng_rows = random.Random(args.seed + 11 + 1000 * dd.rank)
@@ -300,11 +305,16 @@ def main() -> None:
         for _ in range(args.accum):
             ids = packer.batch(args.bsz)
             recall = [None] * ids.shape[0]
+            if args.focus_answers:
+                for b, f in enumerate(packer.last_focus):
+                    if f:
+                        recall[b] = (f if len(f) <= args.focus_answers
+                                     else sorted(random.Random(args.seed + step * 131 + b).sample(f, args.focus_answers)))
             if inserter is not None:
                 rows_l = ids.tolist()
                 for b in range(len(rows_l)):
                     if rng_rows.random() < args.recall_rows:
-                        rows_l[b], recall[b] = inserter.apply(rows_l[b])
+                        rows_l[b], recall[b] = inserter.apply(rows_l[b])    # the inserts move the answers: theirs only
                 ids = torch.tensor(rows_l, dtype=torch.long)
             ids = ids.to(device)
             B, T = ids.shape
@@ -322,7 +332,7 @@ def main() -> None:
                 n_sel = min(P, min(len(c) for c in cand))
                 sel = torch.stack([c[:n_sel] for c in cand]).to(device)               # (B, n_sel)
                 del nll_t, keep
-            elif inserter is not None or args.long_focus:
+            elif inserter is not None or args.long_focus or args.focus_answers:
                 score = None
                 if args.long_focus and T > args.long_window:
                     nll_full = target_nll(teacher.lm_head(), h_t[:, :-1], ids[:, 1:], chunk=args.loss_chunk * 2, amp=amp)

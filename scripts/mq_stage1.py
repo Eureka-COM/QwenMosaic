@@ -99,6 +99,7 @@ def row_packer(args, tok, sources, max_doc=None, seed=None):
           if args.rows == "cluster" else {})
     if args.rows != "cluster":
         kw["holdout"] = args.holdout_docs
+        kw["whole_chats"] = bool(getattr(args, "focus_answers", 0)) or getattr(args, "whole_chats", False)
     return make_packer(args.rows, tok, sources, args.seq_len, seed=args.seed if seed is None else seed, max_doc=max_doc, **kw)
 
 
@@ -177,7 +178,7 @@ def main() -> None:
     model, tok = load_base(args.model, dtype, device)
     mq = convert_to_mosaic_qwen(model, conversion_config(args, tok), keep_teacher=True)
     block_unit = args.unit == "block"
-    if block_unit:
+    if block_unit and args.lora_r > 0:      # --lora-r 0: the FFN stays exactly Qwen's (no LoRA at all)
         mq.add_lora(r=args.lora_r)
     mq.set_trainable(memories=True, norms=not args.no_train_norms, lora=False)
     norm_names = ("attention_norm", "short_norm", "cluster_norm") + (("ffn_norm",) if block_unit else ())
@@ -188,7 +189,7 @@ def main() -> None:
                                                     for p in getattr(l.block, n).parameters()])
                 for i, l in mq.layers.items()}
     if block_unit:          # the LoRA of the converted blocks' FFN (other layers' LoRA stays zero and frozen)
-        for key, w in mq.lora.items():
+        for key, w in (getattr(mq, "lora", None) or {}).items():
             li = int(key.split(".")[1])
             if li in by_layer:
                 by_layer[li] += [w.lora_A, w.lora_B]
