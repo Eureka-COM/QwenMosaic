@@ -40,6 +40,9 @@ WORDS = ("apple banana cherry grape lemon mango melon olive peach pear plum berr
          "rocket comet planet galaxy nebula meteor orbit crater canyon valley river island desert forest glacier "
          "marble copper silver nickel cobalt quartz amber ivory velvet cotton linen wool silk denim").split()
 TASKS = ["niah_noise", "niah_book", "niah_multikey", "vartrack", "multihop", "freqword"]
+# vartrack / multihop above have one chain each, so copying the only number after "VAR ... =" / "room" answers
+# them without following anything; the _d versions add 3 distractor chains of the same form.
+TASKS_D = ["vartrack_d", "multihop_d"]
 
 
 class Haystack:
@@ -89,6 +92,21 @@ def build(task: str, L: int, tok, hay: Haystack, rng: random.Random):
         inserts = [f" VAR {names[0]} = {v}. "] + [f" VAR {names[i + 1]} = VAR {names[i]}. " for i in range(4)]
         query = f"\nFollow the assignments above. The value of VAR {names[-1]} is"
         answer = f" {v}."
+    elif task == "vartrack_d":
+        chains = [[_var(rng) for _ in range(5)] for _ in range(4)]
+        vals = [_num(rng, 5) for _ in chains]
+        for ch, v in zip(chains, vals):
+            inserts += [f" VAR {ch[0]} = {v}. "] + [f" VAR {ch[i + 1]} = VAR {ch[i]}. " for i in range(4)]
+        query = f"\nFollow the assignments above. The value of VAR {chains[0][-1]} is"
+        answer = f" {vals[0]}."
+    elif task == "multihop_d":
+        items = rng.sample(WORDS, 4)
+        boxes = rng.sample(range(10, 100), 4)
+        rooms = rng.sample(range(100, 1000), 4)
+        for it, b, r in zip(items, boxes, rooms):
+            inserts += [f" The {it} is kept in box {b}. ", f" Box {b} is located in room {r}. "]
+        query = f"\nIn which room is the {items[0]} kept? It is kept in room"
+        answer = f" {rooms[0]}."
     elif task == "multihop":
         item, box, room = rng.choice(WORDS), rng.randrange(10, 100), rng.randrange(100, 1000)
         inserts = [f" The {item} is kept in box {box}. ", f" Box {box} is located in room {room}. "]
@@ -107,8 +125,15 @@ def build(task: str, L: int, tok, hay: Haystack, rng: random.Random):
     ins_ids = [enc(s) for s in inserts]
     q_ids = enc(query)
     body = hay.ids(L - sum(map(len, ins_ids)) - len(q_ids) - 8, book=(task != "niah_noise"))
-    if task == "vartrack" or task == "multihop":                  # in order, spread through the context
+    if task in ("vartrack", "multihop"):                         # in order, spread through the context
         depths = sorted(rng.uniform(0.05, 0.9) for _ in ins_ids)
+    elif task in ("vartrack_d", "multihop_d"):                   # each chain in order, the chains interleaved
+        per = 5 if task == "vartrack_d" else 2
+        depths = [0.0] * len(ins_ids)
+        for c in range(len(ins_ids) // per):
+            ds = sorted(rng.uniform(0.05, 0.9) for _ in range(per))
+            for j in range(per):
+                depths[c * per + j] = ds[j]
     elif task == "freqword":
         depths = [rng.uniform(0.05, 0.9) for _ in ins_ids]
     else:
