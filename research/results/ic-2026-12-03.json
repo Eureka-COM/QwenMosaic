@@ -1,0 +1,10 @@
+{"gpu": "RTX 5090 (PC, power limit 70%)", "model": "Qwen/Qwen3.5-0.8B", "student": "B2 = Eureka-COM/qwenmosaic-lm deltas/B2-s2",
+ "env": {"MQ_DENSE_MASK_LIMIT": 16384},
+ "prefill": {"teacher": {"8192": {"seconds": 0.28, "peak_gib_over_weights": 0.57}, "32768": {"seconds": 1.42, "peak_gib_over_weights": 2.15},
+                         "65536": {"seconds": 3.41, "peak_gib_over_weights": 4.29}, "131072": {"seconds": 9.65, "peak_gib_over_weights": 8.58}},
+             "B2": {"8192": {"seconds": 0.53, "peak_gib_over_weights": 0.54}, "32768": {"seconds": 2.85, "peak_gib_over_weights": 2.15},
+                    "65536": {"seconds": 6.57, "peak_gib_over_weights": 4.3}, "131072": {"seconds": 17.56, "peak_gib_over_weights": 8.59}},
+             "B2_before_tiled_masks": {"65536": {"seconds": 16.68, "peak_gib_over_weights": 40.15}, "131072": {"seconds": 124.49, "peak_gib_over_weights": 160.31}}},
+ "cache_bytes_per_token": {"teacher": 12288, "teacher_layers": "6 full-attention layers (GDN states fixed)",
+                           "B2": 98304, "B2_layers": "24 long memories x 8 heads x (key 128 + value 128), bf16; window 256 fixed"},
+ "needle16_niah_multikey_48_samples": {"teacher": {"65536": 0.9583, "131072": 0.9167}, "B2": {"65536": 0.7917, "131072": 0.7292}}}
