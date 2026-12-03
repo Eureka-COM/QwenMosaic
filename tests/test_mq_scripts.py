@@ -1046,3 +1046,32 @@ def test_t2_attention_blocks_match_the_full_mask(tiny_dir):
     finally:
         AttnShort.CHUNK_FROM, AttnShort.BLOCK = old
     assert torch.allclose(full, blk, atol=1e-5) and torch.allclose(g_full, g_blk, atol=1e-4)
+
+
+def test_tiled_block_mask_matches_the_dense_one():
+    """MQ_DENSE_MASK_LIMIT: the tiled block mask (long rows at evaluation) is the same as the dense build."""
+    from mmllm import official
+    T = 1024
+    tokens = torch.empty(1, T, dtype=torch.long)
+    lens = torch.tensor([T])
+    old = official._mask._DENSE_MASK_LIMIT
+    try:
+        for kind, kw in (("long", {"skip": 64}), ("short", {"window": 256})):
+            official._mask._DENSE_MASK_LIMIT = 1 << 20
+            dense = official.memory_mask(kind, False, tokens, lens, "causal", **kw)
+            official._mask._DENSE_MASK_LIMIT = 256
+            tiled = official.memory_mask(kind, False, tokens, lens, "causal", **kw)
+            bm = lambda m: getattr(m, "block_mask", m)
+            q = torch.arange(T).view(-1, 1); k = torch.arange(T).view(1, -1)
+            assert torch.equal(bm(dense).mask_mod(0, 0, q, k), bm(tiled).mask_mod(0, 0, q, k))
+            def active(m):            # per query block, the key blocks it reads (partial or full)
+                out = []
+                for qb in range(m.kv_num_blocks.shape[-1]):
+                    s = set(m.kv_indices[0, 0, qb, : m.kv_num_blocks[0, 0, qb]].tolist())
+                    if m.full_kv_num_blocks is not None:
+                        s |= set(m.full_kv_indices[0, 0, qb, : m.full_kv_num_blocks[0, 0, qb]].tolist())
+                    out.append(s)
+                return out
+            assert active(bm(dense)) == active(bm(tiled)), kind
+    finally:
+        official._mask._DENSE_MASK_LIMIT = old

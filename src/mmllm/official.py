@@ -94,6 +94,10 @@ LeakyAverage = _leaky.LeakyAverage
 memory_mask = _mask.memory_mask
 tokens_to_seq_lens = _mask.tokens_to_seq_lens
 set_block_mask_compile = _mask.set_block_mask_compile
+# Above this length upstream builds the block mask tile by tile (memory ~ rows x T) instead of evaluating the
+# whole T x T grid. Upstream uses 128k; evaluation at long lengths sets e.g. MQ_DENSE_MASK_LIMIT=16384, since the
+# uncompiled dense build costs O(T^2) memory (160 GiB at 128k tokens).
+_mask._DENSE_MASK_LIMIT = int(os.environ.get("MQ_DENSE_MASK_LIMIT", _mask._DENSE_MASK_LIMIT))
 FlexAttentionBias = _mask.FlexAttentionBias
 DocumentLayout = _positions.DocumentLayout
 Positions = _positions.Positions

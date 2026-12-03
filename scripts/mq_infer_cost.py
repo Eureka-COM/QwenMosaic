@@ -4,7 +4,7 @@
         [--lengths 8192,32768,65536,131072] [--no-teacher]
 
 For each length: one forward over the whole text (no gradient), the logits of the last position only.
-Reported: wall time (after one warm-up), peak GPU memory, and the memory a generation cache would have to keep
+Reported: wall time (after a warm-up pass at the same length), peak GPU memory, and the memory a generation cache would have to keep
 per token, counted from the configuration (no cache is implemented for the students yet):
   teacher: the full-attention layers' keys and values (GDN layers keep a fixed-size state);
   student: every layer's long-memory keys and values (the windowed attention keeps a fixed number of tokens).
@@ -58,7 +58,7 @@ def measure(model, ids, device, lengths) -> dict:
         try:
             torch.cuda.empty_cache(); torch.cuda.reset_peak_memory_stats()
             base = torch.cuda.memory_allocated()
-            logits_at(model, x[: min(L, 2048)], device, torch.tensor([min(L, 2048) - 1], device=device))  # warm-up
+            logits_at(model, x, device, torch.tensor([L - 1], device=device))      # warm-up: kernels built for L
             torch.cuda.synchronize(); torch.cuda.reset_peak_memory_stats()
             t0 = time.time()
             logits_at(model, x, device, torch.tensor([L - 1], device=device))
